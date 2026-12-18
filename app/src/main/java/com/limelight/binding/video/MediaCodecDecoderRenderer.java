@@ -24,6 +24,7 @@ import com.limelight.utils.UiHelper;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Context;
+import android.view.Surface;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
@@ -57,7 +58,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private ByteBuffer nextInputBuffer;
 
     private Context context;
-    private Activity activity;
+    private Context activity;
+    private Surface renderSurface;
     private MediaCodec videoDecoder;
     private Thread rendererThread;
     private boolean needsSpsBitstreamFixup, isExynos4;
@@ -274,7 +276,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.renderTarget = renderTarget;
     }
 
-    public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
+    // For rendering without a SurfaceView, e.g. into an XR SurfaceEntity from a service
+    public void setRenderSurface(Surface surface) {
+        this.renderSurface = surface;
+    }
+
+    public MediaCodecDecoderRenderer(Context activity, PreferenceConfiguration prefs,
                                      CrashListener crashListener, int consecutiveCrashCount,
                                      boolean meteredData, boolean requestedHdr,
                                      String glRenderer, PerfOverlayListener perfListener) {
@@ -517,7 +524,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         LimeLog.info("Configuring with format: "+format);
 
-        videoDecoder.configure(format, renderTarget.getSurface(), null, 0);
+        videoDecoder.configure(format, renderTarget != null ? renderTarget.getSurface() : renderSurface, null, 0);
 
         configuredFormat = format;
 
@@ -952,7 +959,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return;
         }
 
-        frameTimeNanos -= UiHelper.getDisplay(activity).getAppVsyncOffsetNanos();
+        frameTimeNanos -= ((android.hardware.display.DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE))
+                .getDisplay(android.view.Display.DEFAULT_DISPLAY).getAppVsyncOffsetNanos();
 
         // Don't render unless a new frame is due. This prevents microstutter when streaming
         // at a frame rate that doesn't match the display (such as 60 FPS on 120 Hz).

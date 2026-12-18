@@ -186,6 +186,16 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // MoonlightXR: go straight back to the last PC and app, once the GL renderer
+        // (needed by the decoder setup) has been probed on an earlier run
+        if (savedInstanceState == null &&
+                !GlPreferences.readPreferences(this).glRenderer.isEmpty() &&
+                com.limelight.xr.XrStreamActivity.shouldAutoConnect(this, getIntent())) {
+            startActivity(new Intent(this, com.limelight.xr.XrStreamActivity.class));
+            finish();
+            return;
+        }
+
         // Assume we're in the foreground when created to avoid a race
         // between binding to CMS and onResume()
         inForeground = true;

@@ -28,6 +28,7 @@ public class StreamConfiguration {
     private int colorRange;
     private int colorSpace;
     private boolean persistGamepadsAfterDisconnect;
+    private String outputName;
 
     public static class Builder {
         private StreamConfiguration config = new StreamConfiguration();
@@ -95,6 +96,12 @@ public class StreamConfiguration {
                     config.attachedGamepadMask |= 1 << i;
                 }
             }
+            return this;
+        }
+
+        // Which host display this session streams (Sunshine per-session display); null = host default
+        public StreamConfiguration.Builder setOutputName(String outputName) {
+            config.outputName = outputName;
             return this;
         }
 
@@ -208,6 +215,10 @@ public class StreamConfiguration {
 
     public boolean getPersistGamepadsAfterDisconnect() {
         return persistGamepadsAfterDisconnect;
+    }
+
+    public String getOutputName() {
+        return outputName;
     }
 
     public int getClientRefreshRateX100() {
