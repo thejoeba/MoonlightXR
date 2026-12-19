@@ -221,7 +221,7 @@ open class XrStreamActivity : ComponentActivity() {
         if (isHosted && !isFinishing) {
             main.postDelayed({
                 shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
-            }, 700)
+            }, 150)
         }
     }
 
@@ -363,8 +363,22 @@ open class XrStreamActivity : ComponentActivity() {
     private fun buildRoot(): View {
         keyCapture = KeyCaptureView(
             this,
-            sendText = { text -> panels.firstOrNull()?.call { text(text) } },
-            sendKey = { code -> tapKey(code) },
+            sendText = { text ->
+                val app = AppTypingService.instance
+                if (keysToApp && app != null) app.appendApp(text) else panels.firstOrNull()?.call { text(text) }
+            },
+            sendKey = { code ->
+                val app = AppTypingService.instance
+                if (keysToApp && app != null) {
+                    when (code) {
+                        KeyEvent.KEYCODE_DEL -> app.backspaceApp()
+                        KeyEvent.KEYCODE_ENTER -> app.sendApp()
+                        else -> Unit
+                    }
+                } else {
+                    tapKey(code)
+                }
+            },
         )
         menuHolder = FrameLayout(this).apply { visibility = View.GONE }
         return LinearLayout(this).apply {
@@ -682,7 +696,11 @@ open class XrStreamActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             background = XrUi.rounded(Color.argb(215, 30, 33, 42), 999f, Color.argb(70, 255, 255, 255))
         }
-        val entity = PanelEntity.create(session, view, IntSize2d(620, 64), "move-handle", Pose(), rig)
+        // The panel is taller than the pill so it's easy to grab; the margin is transparent
+        val holder = FrameLayout(this).apply {
+            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 64, Gravity.CENTER))
+        }
+        val entity = PanelEntity.create(session, holder, IntSize2d(620, 180), "move-handle", Pose(), rig)
         entity.addComponent(MovableComponent.createCustomMovable(session, false, mainExecutor,
             object : EntityMoveListener {
                 override fun onMoveStart(e: Entity, ray: Ray, pose: Pose, scale: Float, parent: Entity) {
@@ -721,6 +739,7 @@ open class XrStreamActivity : ComponentActivity() {
         val handleWorld = Pose(wanted.translation, yawQuat(yawOf(wanted)))
         val newRig = handleWorld.compose(Pose(local.translation).inverse)
         userOffset = basePose().inverse.compose(newRig)
+        settings.rigOffset = userOffset
         applyRig()
     }
 
@@ -755,6 +774,7 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun recenter() {
         userOffset = Pose()
+        settings.rigOffset = null
         val head = headPose() ?: return applyRig()
         basePos = head.translation
         baseYaw = yawOf(head)
@@ -767,7 +787,11 @@ open class XrStreamActivity : ComponentActivity() {
         if (!sceneReady) return
         if (!rigInitialized) {
             rigInitialized = headPose() != null || !headTracking
-            if (rigInitialized) recenter()
+            if (rigInitialized) {
+                recenter()
+                // Back where the user last dragged the screens, relative to where they look
+                settings.rigOffset?.let { userOffset = it; settings.rigOffset = it; applyRig() }
+            }
             return
         }
         if (!walking) return
@@ -1398,21 +1422,35 @@ class XrSettings(context: Context) {
         set(v) = p.edit().putFloat("appHeight", v).apply()
     /** Where the user dragged the third window, relative to the rig; null for the default spot. */
     var appPose: Pose?
-        get() = if (!p.contains("appX")) null else Pose(
-            Vector3(p.getFloat("appX", 0f), p.getFloat("appY", 0f), p.getFloat("appZ", 0f)),
-            Quaternion(0f, sin(p.getFloat("appYaw", 0f) / 2), 0f, cos(p.getFloat("appYaw", 0f) / 2)),
+        get() = loadPose("app")
+        set(v) = savePose("app", v)
+
+    /** Where the user dragged the screens, relative to where they were looking at the time. */
+    var rigOffset: Pose?
+        get() = loadPose("rig")
+        set(v) = savePose("rig", v)
+
+    // Upright poses: position and heading
+    private fun loadPose(key: String): Pose? {
+        if (!p.contains("${key}X")) return null
+        val yaw = p.getFloat("${key}Yaw", 0f)
+        return Pose(
+            Vector3(p.getFloat("${key}X", 0f), p.getFloat("${key}Y", 0f), p.getFloat("${key}Z", 0f)),
+            Quaternion(0f, sin(yaw / 2), 0f, cos(yaw / 2)),
         )
-        set(v) {
-            val e = p.edit()
-            if (v == null) {
-                e.remove("appX").remove("appY").remove("appZ").remove("appYaw")
-            } else {
-                val f = Pose(Vector3(), v.rotation).transformPoint(Vector3(0f, 0f, -1f))
-                e.putFloat("appX", v.translation.x).putFloat("appY", v.translation.y)
-                    .putFloat("appZ", v.translation.z).putFloat("appYaw", atan2(-f.x, -f.z))
-            }
-            e.apply()
+    }
+
+    private fun savePose(key: String, v: Pose?) {
+        val e = p.edit()
+        if (v == null) {
+            e.remove("${key}X").remove("${key}Y").remove("${key}Z").remove("${key}Yaw")
+        } else {
+            val f = Pose(Vector3(), v.rotation).transformPoint(Vector3(0f, 0f, -1f))
+            e.putFloat("${key}X", v.translation.x).putFloat("${key}Y", v.translation.y)
+                .putFloat("${key}Z", v.translation.z).putFloat("${key}Yaw", atan2(-f.x, -f.z))
         }
+        e.apply()
+    }
 
     fun resetLayout() {
         p.edit().remove("distance").remove("panelWidth").remove("curveDegrees").remove("heightOffset")

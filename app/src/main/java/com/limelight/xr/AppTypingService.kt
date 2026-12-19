@@ -73,6 +73,11 @@ class AppTypingService : AccessibilityService() {
         return buffer
     }
 
+    /** Types [text] at the end of the app's field (the on-screen keyboard's path). */
+    fun appendApp(text: String): Boolean = currentText()?.let { setAppText(it + text) } ?: false
+
+    fun backspaceApp(): Boolean = currentText()?.let { setAppText(it.dropLast(1)) } ?: false
+
     /** Replaces the hosted app's text field contents. */
     fun setAppText(text: String): Boolean {
         val box = findBox() ?: return false
