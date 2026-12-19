@@ -13,5 +13,7 @@ interface IStreamService {
     oneway void mouseMove(int dx, int dy);
     oneway void mouseButton(boolean down, int button);
     oneway void scroll(int amount);
+    oneway void hscroll(int amount);
+    oneway void text(String text);
     oneway void key(int keyCode, int deviceId, boolean down, int modifiers);
 }

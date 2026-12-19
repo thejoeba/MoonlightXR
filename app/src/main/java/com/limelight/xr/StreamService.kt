@@ -73,6 +73,14 @@ abstract class StreamService : Service() {
             conn?.sendMouseHighResScroll(amount.toShort())
         }
 
+        override fun hscroll(amount: Int) {
+            conn?.sendMouseHighResHScroll(amount.toShort())
+        }
+
+        override fun text(text: String) {
+            conn?.sendUtf8Text(text)
+        }
+
         override fun key(keyCode: Int, deviceId: Int, down: Boolean, modifiers: Int) {
             val c = conn ?: return
             val translated = keyboard.translate(keyCode, deviceId)

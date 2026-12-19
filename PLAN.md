@@ -292,3 +292,21 @@ Options, best first:
 - P-3: if native Teams can't be embedded, is Teams web in a panel acceptable, or is
   native Teams a hard requirement (then Home Space hybrid)?
 - Should Teams audio/calls duck or mute the PC stream's audio?
+
+## Controls (2026-12-18, untested in the headset)
+
+- **Bar** under the screens: Menu, Recenter, Keyboard, pointer mode, Right-click, status, ✕ exit.
+- **Menu** (opens above the bar, two columns):
+  - View: recenter, reset layout, swap displays, follow mode, distance, size, curve, height
+  - Input: pointer mode, trackpad speed, hold time
+  - Keyboard: show keyboard, Esc, Tab, Alt+Tab, Super, Ctrl+Alt+Del, Copy, Paste, Alt+F4
+  - Stream: audio, displays & quality, reconnect, switch PC
+  - A gesture cheat sheet and Exit.
+- **Pointer modes:**
+  - Mouse: pinch+move drags, hold still scrolls
+  - Touch: pinch+move scrolls naturally, hold still drags
+  - Trackpad: relative cursor; hold still drags
+- **Move handle** above the screens: drag to move both, tap twice to recenter.
+- **Recenter gesture:** pinch with both hands and hold 0.7 s (hand tracking).
+- **Keyboard:** the system keyboard types through `KeyCaptureView`. Text goes to the host as UTF-8 and edits become backspaces, so nothing is buffered on the puck. Physical keys go through as before.
+- **Shortcuts:** Ctrl+Alt+R recenter, Ctrl+Alt+M menu.
