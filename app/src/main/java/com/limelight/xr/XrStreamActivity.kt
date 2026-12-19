@@ -236,7 +236,6 @@ open class XrStreamActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (stoppedAt != 0L) Log.i(TAG, "back on top after ${SystemClock.elapsedRealtime() - stoppedAt} ms")
         // Covered by one of the app's screens, the system may have put the app's window (and
         // our panels) somewhere else meanwhile: put everything back where it belongs
         if (sceneReady) {
@@ -244,11 +243,37 @@ open class XrStreamActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        // One of the app's own screens opened on top of us, hiding our panels: go back on top
+    private var resumedNow = false
+
+    override fun onResume() {
+        super.onResume()
+        resumedNow = true
+        if (stoppedAt != 0L) {
+            Log.i(TAG, "back on top ${SystemClock.elapsedRealtime() - stoppedAt} ms after pause")
+            stoppedAt = 0L
+            if (sceneReady) for (delayMs in longArrayOf(0, 250, 1000)) main.postDelayed({ layoutPanels(); applyRig() }, delayMs)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resumedNow = false
+        // One of the app's own screens opening on top of us pauses us at once (stop comes over
+        // a second later): go back on top now. The helper skips this if another task took
+        // the front, e.g. going home. The new screen may not be on top yet, so try a few times.
         if (isHosted && !isFinishing) {
             stoppedAt = SystemClock.elapsedRealtime()
+            for (delayMs in longArrayOf(0, 120, 300, 600)) {
+                main.postDelayed({
+                    if (!resumedNow && !isFinishing) shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
+                }, delayMs)
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (isHosted && !isFinishing && !resumedNow) {
             shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
         }
     }
