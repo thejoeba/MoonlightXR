@@ -125,6 +125,8 @@ open class XrStreamActivity : ComponentActivity() {
     private lateinit var keyboardChip: TextView
     private lateinit var menuChip: TextView
     private lateinit var menuHolder: FrameLayout
+    private var menuOpenedAt = 0L
+    private var barPxPerMeter = 0f
     private lateinit var keyCapture: KeyCaptureView
     private var menuOpen = false
     private var keyboardShown = false
@@ -137,6 +139,9 @@ open class XrStreamActivity : ComponentActivity() {
     private var baseYaw = 0f
     private var targetYaw = 0f
     private var turnedSince = 0L
+    private var lastHeadPos: Vector3? = null
+    private var walkVelocity = Vector3(0f, 0f, 0f)
+    private var walkingSince = 0L
     private var rigInitialized = false
     private var userOffset = Pose()
 
@@ -203,6 +208,7 @@ open class XrStreamActivity : ComponentActivity() {
                 session.scene.mainPanelEntity
             }
             barPanel.sizeInPixels = IntSize2d(BAR_WIDTH, BAR_HEIGHT)
+            if (barPanel.size.width > 0f) barPxPerMeter = barPanel.sizeInPixels.width / barPanel.size.width
             if (isHosted) setUpAppWindow()
             panels += StreamPanel("Left", LeftStreamService::class.java, -1)
             panels += StreamPanel("Right", RightStreamService::class.java, 1)
@@ -215,6 +221,7 @@ open class XrStreamActivity : ComponentActivity() {
             return
         }
         panels.forEach { it.bind() }
+        watchTouchpad()
 
         val missing = listOf(HEAD_TRACKING, HAND_TRACKING)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -248,6 +255,7 @@ open class XrStreamActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumedNow = true
+        if (sceneReady) watchTouchpad()
         if (stoppedAt != 0L) {
             Log.i(TAG, "back on top ${SystemClock.elapsedRealtime() - stoppedAt} ms after pause")
             stoppedAt = 0L
@@ -284,6 +292,7 @@ open class XrStreamActivity : ComponentActivity() {
             AppTypingService.keySink = null
             AppTypingService.onAppTouched = null
         }
+        if (ShellHelper.available()) shell.withService { it.stopTouchpad() }
         shell.release()
         headless?.stop()
         main.removeCallbacksAndMessages(null)
@@ -433,7 +442,15 @@ open class XrStreamActivity : ComponentActivity() {
                 }
             },
         )
-        menuHolder = FrameLayout(this).apply { visibility = View.GONE }
+        // Taps right after opening are ignored: the panel is still growing then, so the menu
+        // can pass under the pointer and catch a stray tap (e.g. landing on Recenter)
+        menuHolder = object : FrameLayout(this) {
+            override fun onInterceptTouchEvent(ev: MotionEvent) =
+                SystemClock.elapsedRealtime() - menuOpenedAt < 400 || super.onInterceptTouchEvent(ev)
+
+            @SuppressLint("ClickableViewAccessibility")
+            override fun onTouchEvent(ev: MotionEvent) = SystemClock.elapsedRealtime() - menuOpenedAt < 400
+        }.apply { visibility = View.GONE }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(menuHolder, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -480,6 +497,7 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun setMenuOpen(open: Boolean) {
         menuOpen = open
+        if (open) menuOpenedAt = SystemClock.elapsedRealtime()
         menuChip.text = if (open) "✕  Close" else "☰  Menu"
         if (open) rebuildMenu()
         menuHolder.visibility = if (open) View.VISIBLE else View.GONE
@@ -502,11 +520,11 @@ open class XrStreamActivity : ComponentActivity() {
                 setWalking(it == 0)
             }
             stepper("Turn to follow at", "${settings.turnAngleDegrees}°",
-                hint = "Walking: how far you look away before the screens turn with you") {
+                hint = "Walking: how far your walking direction turns before the screens follow it") {
                 settings.turnAngleDegrees = (settings.turnAngleDegrees + it * 5).coerceIn(10, 120); rebuildMenu()
             }
             stepper("Turn after", "%.1f s".format(settings.turnDelayMs / 1000f),
-                hint = "Walking: how long you look away first") {
+                hint = "Walking: how long you walk that way first") {
                 settings.turnDelayMs = (settings.turnDelayMs + it * 250).coerceIn(0, 5000); rebuildMenu()
             }
                         stepper("Distance", "%.1f m".format(settings.distance)) {
@@ -760,6 +778,63 @@ open class XrStreamActivity : ComponentActivity() {
         return entity
     }
 
+    private var handleGrabOrigin = Vector3(0f, 0f, 0f)
+    private var handleLastOrigin = Vector3(0f, 0f, 0f)
+    private var handleLastDirection = Vector3(0f, 0f, -1f)
+    private var handleTouchDepth = 0f  // meters added by a second finger on the touchpad
+    private var handleGrabHand: Hand? = null
+    private var handleGrabPalm: Vector3? = null
+
+    /** The palm's position in activity space, while the hand is tracked. */
+    private fun palmPosition(hand: Hand?): Vector3? {
+        val state = hand?.state?.value ?: return null
+        if (state.trackingState != TrackingState.TRACKING) return null
+        val palm = state.handJoints[HandJointType.PALM] ?: return null
+        return runCatching { session.scene.perceptionSpace.transformPoseTo(palm, session.scene.activitySpace).translation }.getOrNull()
+    }
+
+    /**
+     * The screens swing around your head, sideways and up/down, at the same distance and still
+     * facing you. Pushing or pulling your hand along the ray, or a second finger sliding on the
+     * puck's touchpad while one holds, moves them away or closer.
+     */
+    private fun updateHandleDrag() {
+        val start = handleGrabPoint ?: return
+        val now = handleLastOrigin + handleLastDirection.toNormalized() * handleGrabDistance
+        val pivot = handleGrabPivot
+        val turn = angleDiff(yawToward(pivot, now), yawToward(pivot, start))
+        val tilt = elevation(now - pivot) - elevation(start - pivot)
+        val heading = yawToward(pivot, now)
+        val spin = axisAngle(Vector3(cos(heading), 0f, -sin(heading)), tilt) * yawQuat(turn)
+        val offset = spin * (handleGrabRig.translation - pivot)
+        var push = handleTouchDepth
+        // The hand ray starts near your head, so pushing your hand barely moves it: use the palm
+        val palmStart = handleGrabPalm
+        val palmNow = palmPosition(handleGrabHand)
+        if (palmStart != null && palmNow != null) push += (palmNow - palmStart).dot(handleGrabDirection) * HANDLE_PUSH_GAIN
+        // The rig's origin sits at your head, not at the screens: push along the line from your
+        // head to the pill, keeping the pill between 0.4 and 6 m away
+        val grabbed = (start - pivot).length
+        push = push.coerceIn(0.4f - grabbed, 6f - grabbed)
+        val toward = (now - pivot).toNormalized()
+        val newRig = Pose(pivot + offset + toward * push, spin * handleGrabRig.rotation)
+        userOffset = basePose().inverse.compose(newRig)
+        applyRig()
+    }
+    private var handleGrabPivot = Vector3(0f, 0f, 0f)
+    private var handleGrabDirection = Vector3(0f, 0f, -1f)
+
+    /** Angle of [v] above the horizontal. */
+    private fun elevation(v: Vector3) = atan2(v.y, kotlin.math.hypot(v.x, v.z))
+
+    private fun axisAngle(axis: Vector3, angle: Float): Quaternion {
+        val a = axis.toNormalized() * sin(angle / 2)
+        return Quaternion(a.x, a.y, a.z, cos(angle / 2))
+    }
+
+    /** Heading (about +Y, as [yawOf]) of the direction from [from] to [to], ignoring height. */
+    private fun yawToward(from: Vector3, to: Vector3) = atan2(-(to.x - from.x), -(to.z - from.z))
+
     private var handleGrabDistance = 0f
     private var handleGrabPoint: Vector3? = null
     private var handleGrabRig = Pose()
@@ -770,6 +845,18 @@ open class XrStreamActivity : ComponentActivity() {
             InputEvent.Action.DOWN -> {
                 val hit = event.hitInfoList.firstOrNull { it.inputEntity == handle }?.hitPosition ?: return
                 handleGrabPoint = hit
+                handleGrabOrigin = event.origin
+                handleGrabPivot = headPose()?.translation ?: event.origin
+                handleGrabDirection = event.direction.toNormalized()
+                handleLastOrigin = event.origin
+                handleLastDirection = event.direction
+                handleTouchDepth = 0f
+                handleGrabHand = when (event.pointerType) {
+                    InputEvent.Pointer.LEFT -> runCatching { Hand.left(session) }.getOrNull()
+                    InputEvent.Pointer.RIGHT -> runCatching { Hand.right(session) }.getOrNull()
+                    else -> null
+                }.takeIf { event.source == InputEvent.Source.HANDS }
+                handleGrabPalm = palmPosition(handleGrabHand)
                 handleGrabDistance = (hit - event.origin).length
                 handleGrabRig = currentRigPose()
                 handleMoveStart = SystemClock.elapsedRealtime()
@@ -777,13 +864,14 @@ open class XrStreamActivity : ComponentActivity() {
             }
             InputEvent.Action.MOVE -> {
                 val start = handleGrabPoint ?: return
+                handleLastOrigin = event.origin
+                handleLastDirection = event.direction
                 val now = event.origin + event.direction.toNormalized() * handleGrabDistance
-                val delta = now - start
-                if (!handleMoved && delta.length < 0.01f) return
+                val palmStart = handleGrabPalm
+                val palmMoved = palmStart != null && (palmPosition(handleGrabHand)?.minus(palmStart)?.length ?: 0f) > 0.01f
+                if (!handleMoved && (now - start).length < 0.01f && !palmMoved) return
                 handleMoved = true
-                val newRig = Pose(handleGrabRig.translation + delta, handleGrabRig.rotation)
-                userOffset = basePose().inverse.compose(newRig)
-                applyRig()
+                updateHandleDrag()
             }
             InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
                 if (handleGrabPoint == null) return
@@ -863,15 +951,25 @@ open class XrStreamActivity : ComponentActivity() {
         val follow = 1f - exp(-dt / 0.25f)
         basePos = lerp(basePos, head.translation, follow)
 
-        val headYaw = yawOf(head)
-        if (abs(angleDiff(headYaw, targetYaw)) > settings.turnDegrees) {
-            if (turnedSince == 0L) turnedSince = now
-            if (now - turnedSince > settings.turnDelayMs) {
-                targetYaw = headYaw
-                turnedSince = 0
+        // Heading follows the way you walk, not the way you look: smoothed horizontal velocity,
+        // counted only while walking steadily and roughly forward (not backing up or sidestepping)
+        val previous = lastHeadPos
+        lastHeadPos = head.translation
+        if (previous == null || dt <= 0f) return applyRig()
+        val raw = (head.translation - previous) / dt
+        walkVelocity = lerp(walkVelocity, Vector3(raw.x, 0f, raw.z), 1f - exp(-dt / 0.3f))
+        val speed = walkVelocity.length
+        val walkYaw = atan2(-walkVelocity.x, -walkVelocity.z)
+        val forward = abs(angleDiff(walkYaw, yawOf(head))) < Math.toRadians(70.0).toFloat()
+        if (speed > WALK_SPEED && forward) {
+            if (walkingSince == 0L) walkingSince = now
+            if (now - walkingSince > settings.turnDelayMs &&
+                abs(angleDiff(walkYaw, targetYaw)) > settings.turnDegrees
+            ) {
+                targetYaw = walkYaw
             }
         } else {
-            turnedSince = 0
+            walkingSince = 0
         }
         baseYaw += angleDiff(targetYaw, baseYaw) * (1f - exp(-dt / 0.3f))
         applyRig()
@@ -883,7 +981,9 @@ open class XrStreamActivity : ComponentActivity() {
         rig.setPose(rigPose)
         // The bar sits under the screens; with the menu open the panel grows upward from it
         val barBottom = screenCenterY() - screenHeight() / 2 - 0.22f
-        val height = barPanel.size.height
+        // The height it's about to have: a resize lands a moment later than we ask for it
+        val pixels = BAR_HEIGHT + if (menuOpen) MENU_HEIGHT else 0
+        val height = if (barPxPerMeter > 0f) pixels / barPxPerMeter else barPanel.size.height
         val z = -settings.distance + if (menuOpen) 0.45f else 0.25f
         barPanel.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height / 2, z))))
         if (isHosted) session.scene.mainPanelEntity.setPose(rigPose.compose(appLocalPose()))
@@ -917,8 +1017,11 @@ open class XrStreamActivity : ComponentActivity() {
     /** Both hands pinching, held for a moment, recenters. */
     private fun checkHands(now: Long) {
         if (!handTracking) return
-        val both = isPinching(runCatching { Hand.left(session) }.getOrNull()) &&
-            isPinching(runCatching { Hand.right(session) }.getOrNull())
+        val left = runCatching { Hand.left(session) }.getOrNull()
+        val right = runCatching { Hand.right(session) }.getOrNull()
+        checkMiddlePinch("left", left, now)
+        checkMiddlePinch("right", right, now)
+        val both = isPinching(left) && isPinching(right)
         if (!both) {
             bothPinchedSince = 0
             bothPinchFired = false
@@ -931,6 +1034,113 @@ open class XrStreamActivity : ComponentActivity() {
             recenter()
             status("Recentered")
         }
+    }
+
+    // ---- Scroll and right-click: two fingers on the puck's touchpad, or thumb to middle finger ----
+
+    // The screen each pointer (puck, left hand, right hand) is over, if it's one of ours
+    private val pointerPanel = HashMap<String, StreamPanel>()
+
+    private fun pointerKey(event: InputEvent) =
+        if (event.source == InputEvent.Source.MOUSE) "mouse" else event.pointerType.toString()
+
+    private fun trackPointer(event: InputEvent, panel: StreamPanel, onIt: Boolean) {
+        val key = pointerKey(event)
+        when {
+            event.action == InputEvent.Action.HOVER_EXIT -> if (pointerPanel[key] === panel) pointerPanel.remove(key)
+            onIt && (event.action == InputEvent.Action.HOVER_MOVE || event.action == InputEvent.Action.HOVER_ENTER ||
+                event.action == InputEvent.Action.DOWN) -> pointerPanel[key] = panel
+        }
+    }
+
+    private fun watchTouchpad() {
+        val available = ShellHelper.available()
+        Log.i(TAG, "touchpad: shizuku ${if (available) "available" else "not running"}")
+        if (available) shell.withService { s -> Log.i(TAG, "touchpad: " + s.watchTouchpad(touchpadListener)) }
+    }
+
+    private var touchpadScroll = 0f
+    private var touchpadHScroll = 0f
+
+    private val touchpadListener = object : ITouchpadListener.Stub() {
+        override fun onScroll(dx: Float, dy: Float) {
+            main.post {
+                if (handleGrabPoint != null) {
+                    // Holding the pill: a second finger sliding away pushes the screens back
+                    handleTouchDepth += -dy * TOUCHPAD_DEPTH
+                    handleMoved = true
+                    updateHandleDrag()
+                    return@post
+                }
+                val panel = pointerPanel["mouse"] ?: return@post
+                // Natural, like a phone: content follows the fingers
+                touchpadScroll += dy * TOUCHPAD_SCROLL
+                touchpadHScroll += -dx * TOUCHPAD_SCROLL
+                touchpadScroll = panel.flushScroll(touchpadScroll, vertical = true)
+                touchpadHScroll = panel.flushScroll(touchpadHScroll, vertical = false)
+            }
+        }
+
+        override fun onTwoFingerTap() {
+            main.post { pointerPanel["mouse"]?.rightClick() }
+        }
+    }
+
+    private class HandGesture {
+        var since = 0L
+        var start: Vector3? = null
+        var last: Vector3? = null
+        var scrolling = false
+        var scroll = 0f
+        var hScroll = 0f
+    }
+
+    private val handGestures = mapOf("left" to HandGesture(), "right" to HandGesture())
+
+    /** Thumb to middle finger: a quick pinch right-clicks; pinch and move scrolls the screen pointed at. */
+    private fun checkMiddlePinch(side: String, hand: Hand?, now: Long) {
+        val g = handGestures.getValue(side)
+        val tip = middlePinchPoint(hand)
+        if (tip == null) {
+            if (g.since != 0L && !g.scrolling && now - g.since < 400) pointedPanel(side)?.rightClick()
+            g.since = 0L; g.start = null; g.last = null; g.scrolling = false; g.scroll = 0f; g.hScroll = 0f
+            return
+        }
+        if (g.since == 0L) {
+            g.since = now; g.start = tip; g.last = tip
+            return
+        }
+        val start = g.start ?: return
+        if (!g.scrolling && (tip - start).length > 0.015f) g.scrolling = true
+        val last = g.last ?: tip
+        g.last = tip
+        if (!g.scrolling) return
+        val panel = pointedPanel(side) ?: return
+        // Movement relative to the screens: up/down scrolls, sideways scrolls horizontally.
+        // Natural, like grabbing the page: move up and the content moves up.
+        val local = currentRigPose().rotation.inverse * (tip - last)
+        g.scroll += -local.y * HAND_SCROLL
+        g.hScroll += -local.x * HAND_SCROLL
+        g.scroll = panel.flushScroll(g.scroll, vertical = true)
+        g.hScroll = panel.flushScroll(g.hScroll, vertical = false)
+    }
+
+    /** The screen that hand points at; if the system doesn't say which hand a ray is, any hand ray. */
+    private fun pointedPanel(side: String) =
+        pointerPanel.entries.firstOrNull { it.key.equals(side, ignoreCase = true) }?.value
+            ?: pointerPanel.entries.firstOrNull { it.key != "mouse" && it.key != "LEFT" && it.key != "RIGHT" }?.value
+
+    /** Where thumb and middle finger meet (activity space), while they pinch and the index doesn't. */
+    private fun middlePinchPoint(hand: Hand?): Vector3? {
+        val state = hand?.state?.value ?: return null
+        if (state.trackingState != TrackingState.TRACKING) return null
+        val thumb = state.handJoints[HandJointType.THUMB_TIP] ?: return null
+        val middle = state.handJoints[HandJointType.MIDDLE_TIP]?.translation ?: return null
+        val index = state.handJoints[HandJointType.INDEX_TIP]?.translation ?: return null
+        if ((thumb.translation - middle).length > 0.02f || (thumb.translation - index).length < 0.035f) return null
+        return runCatching {
+            session.scene.perceptionSpace.transformPoseTo(thumb, session.scene.activitySpace).translation
+        }.getOrNull()
     }
 
     private fun isPinching(hand: Hand?): Boolean {
@@ -1183,6 +1393,7 @@ open class XrStreamActivity : ComponentActivity() {
 
         private fun onRay(event: InputEvent) {
             val hit = event.hitInfoList.firstOrNull { it.inputEntity == entity }
+            trackPointer(event, this, hit != null)
             if (hit == null) {
                 if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) endPress()
                 // A drag that leaves this screen carries on across the other one: both sessions
@@ -1323,6 +1534,20 @@ open class XrStreamActivity : ComponentActivity() {
             }
         }
 
+        /** Sends whole wheel steps of [amount] (120 = one notch); returns what's left over. */
+        fun flushScroll(amount: Float, vertical: Boolean): Float {
+            val steps = amount.toInt()
+            if (abs(steps) < 30) return amount
+            if (vertical) call { scroll(steps) } else call { hscroll(steps) }
+            return amount - steps
+        }
+
+        fun rightClick() {
+            val button = MouseButtonPacket.BUTTON_RIGHT.toInt()
+            call { mouseButton(true, button) }
+            call { mouseButton(false, button) }
+        }
+
         private fun pressButton() {
             mouseButtonHeld = takeButton()
             val button = mouseButtonHeld
@@ -1372,6 +1597,11 @@ open class XrStreamActivity : ComponentActivity() {
         private const val BAR_WIDTH = 1500
         private const val BAR_HEIGHT = 120
         private const val MENU_HEIGHT = 980
+        private const val TOUCHPAD_SCROLL = 1.2f  // wheel units per touchpad unit (25 per mm)
+        private const val HAND_SCROLL = 8000f  // wheel units per meter: a notch per 1.5 cm
+        private const val TOUCHPAD_DEPTH = 0.002f  // meters per touchpad unit (25 per mm) of finger centroid
+        private const val HANDLE_PUSH_GAIN = 3f  // screen distance per meter the hand pushes along the ray
+        private const val WALK_SPEED = 0.35f  // m/s of steady walking before the heading follows it
         private const val QUAD_WIDTH = 1.4f
         private const val QUAD_HEIGHT = QUAD_WIDTH * 9f / 16f
         const val POINTER_MOUSE = 0

@@ -77,6 +77,96 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
     } catch (t: Throwable) {
         "failed: ${t.message}"
     }
+    @Volatile private var touchpadThread: Thread? = null
+
+    override fun watchTouchpad(listener: ITouchpadListener): String {
+        stopTouchpad()
+        val device = touchpadDevice() ?: return "no touchpad found"
+        val thread = Thread({ readTouchpad(device, listener) }, "touchpad")
+        touchpadThread = thread
+        thread.start()
+        return "watching ${device.path}"
+    }
+
+    override fun stopTouchpad() {
+        touchpadThread?.interrupt()
+        touchpadThread = null
+    }
+
+    /** The touchpad's /dev/input node. Sysfs names aren't readable by the shell user; getevent asks the device. */
+    private fun touchpadDevice(): java.io.File? {
+        var path: String? = null
+        for (line in shell("getevent", "-i").lines()) {
+            line.trim().let {
+                if (it.startsWith("add device")) path = it.substringAfter(": ").trim()
+                else if (it.startsWith("name:") && it.contains("\"$TOUCHPAD_NAME\"")) return path?.let { p -> java.io.File(p) }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Raw multitouch events: two fingers that move together scroll; two fingers lifted quickly
+     * without moving are a tap. One finger is left to the system, which drives the pointer with it.
+     */
+    private fun readTouchpad(device: java.io.File, listener: ITouchpadListener) {
+        val slots = HashMap<Int, FloatArray>()  // slot -> [x, y]
+        val active = HashSet<Int>()
+        var slot = 0
+        var two = false
+        var scrolling = false
+        var startedAt = 0L
+        var startX = 0f; var startY = 0f; var lastX = 0f; var lastY = 0f
+        val event = ByteArray(24)  // struct input_event on 64-bit: timeval(16) type(2) code(2) value(4)
+        try {
+            java.io.FileInputStream(device).use { input ->
+                val buffer = java.nio.ByteBuffer.wrap(event).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                while (!Thread.currentThread().isInterrupted) {
+                    var read = 0
+                    while (read < 24) {
+                        val n = input.read(event, read, 24 - read)
+                        if (n < 0) return
+                        read += n
+                    }
+                    val type = buffer.getShort(16).toInt()
+                    val code = buffer.getShort(18).toInt()
+                    val value = buffer.getInt(20)
+                    when {
+                        type == EV_ABS && code == ABS_MT_SLOT -> slot = value
+                        type == EV_ABS && code == ABS_MT_TRACKING_ID -> if (value < 0) active -= slot else active += slot
+                        type == EV_ABS && code == ABS_MT_POSITION_X -> slots.getOrPut(slot) { FloatArray(2) }[0] = value.toFloat()
+                        type == EV_ABS && code == ABS_MT_POSITION_Y -> slots.getOrPut(slot) { FloatArray(2) }[1] = value.toFloat()
+                        type == EV_SYN && code == SYN_REPORT -> {
+                            val now = System.currentTimeMillis()
+                            if (active.size >= 2) {
+                                val points = active.mapNotNull { slots[it] }
+                                val x = points.map { it[0] }.average().toFloat()
+                                val y = points.map { it[1] }.average().toFloat()
+                                if (!two) {
+                                    two = true; scrolling = false; startedAt = now
+                                    startX = x; startY = y; lastX = x; lastY = y
+                                } else {
+                                    if (!scrolling && kotlin.math.hypot(x - startX, y - startY) > SCROLL_SLOP) {
+                                        scrolling = true
+                                        lastX = x; lastY = y
+                                    }
+                                    if (scrolling && (x != lastX || y != lastY)) {
+                                        listener.onScroll(x - lastX, y - lastY)
+                                        lastX = x; lastY = y
+                                    }
+                                }
+                            } else if (active.isEmpty() && two) {
+                                if (!scrolling && now - startedAt < TAP_MS) listener.onTwoFingerTap()
+                                two = false
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "touchpad reader stopped: $t")
+        }
+    }
 
     private class TaskSnapshot(val id: Int, val top: ComponentName?)
 
@@ -100,6 +190,16 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
 
     companion object {
         private const val TAG = "MoonlightXR"
+        private const val TOUCHPAD_NAME = "IQS9150"
+        private const val EV_SYN = 0
+        private const val EV_ABS = 3
+        private const val SYN_REPORT = 0
+        private const val ABS_MT_SLOT = 0x2f
+        private const val ABS_MT_POSITION_X = 0x35
+        private const val ABS_MT_POSITION_Y = 0x36
+        private const val ABS_MT_TRACKING_ID = 0x39
+        private const val SCROLL_SLOP = 60f  // touchpad units (25 per mm) before two fingers scroll
+        private const val TAP_MS = 300
     }
 }
 
@@ -113,6 +213,7 @@ class ShellHelper(private val context: Context, private val log: (String) -> Uni
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val s = IShellHelper.Stub.asInterface(binder)
             service = s
+            shared = s
             val actions = pending.toList()
             pending.clear()
             actions.forEach { runInBackground(s, it) }
@@ -130,7 +231,9 @@ class ShellHelper(private val context: Context, private val log: (String) -> Uni
     /** Runs [action] on a background thread once the helper is bound. False if Shizuku isn't running. */
     fun withService(action: (IShellHelper) -> Unit): Boolean {
         if (!available()) return false
-        service?.let { runInBackground(it, action); return true }
+        // Shizuku tells only the first connection in a process when the helper is ready, and the
+        // hosted activity binds right after the one that launched it: share the connection
+        (service ?: shared?.takeIf { it.asBinder().isBinderAlive })?.let { runInBackground(it, action); return true }
         pending += action
         if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
             bind()
@@ -148,7 +251,12 @@ class ShellHelper(private val context: Context, private val log: (String) -> Uni
     }
 
     private fun runInBackground(s: IShellHelper, action: (IShellHelper) -> Unit) {
-        Thread { runCatching { action(s) }.onFailure { log("Shizuku helper: ${it.message}") } }.start()
+        Thread {
+            runCatching { action(s) }.onFailure {
+                Log.w("MoonlightXR", "Shizuku helper call failed", it)
+                log("Shizuku helper: ${it.message}")
+            }
+        }.start()
     }
 
     private fun bind() = Shizuku.bindUserService(args(), connection)
@@ -165,6 +273,8 @@ class ShellHelper(private val context: Context, private val log: (String) -> Uni
 
     companion object {
         private const val REQUEST_CODE = 47
+
+        @Volatile private var shared: IShellHelper? = null
 
         fun available() = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
     }

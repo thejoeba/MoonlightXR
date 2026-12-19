@@ -1,5 +1,7 @@
 package com.limelight.xr;
 
+import com.limelight.xr.ITouchpadListener;
+
 // Runs as the shell user via Shizuku: task control MoonlightXR can't do as an app.
 interface IShellHelper {
     // Shizuku calls this transaction code when it unbinds the service.
@@ -14,4 +16,10 @@ interface IShellHelper {
 
     // Adds an accessibility service to the enabled list, keeping the others.
     String enableAccessibility(String component) = 3;
+
+    // Reads the puck's touchpad (the shell user may read /dev/input) and reports two-finger
+    // gestures to listener until stopTouchpad or the listener dies. Returns a log line.
+    String watchTouchpad(ITouchpadListener listener) = 4;
+
+    void stopTouchpad() = 5;
 }
