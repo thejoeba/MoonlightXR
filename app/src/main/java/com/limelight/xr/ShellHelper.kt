@@ -32,12 +32,14 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
             val t = tasks(50).firstOrNull { it.top?.packageName == pkg }
             val key = t?.let { "${it.id}/${it.top?.className}" }.orEmpty()
             if (key.isNotEmpty() && key == stableKey) {
-                if (System.currentTimeMillis() - stableSince > 2_500) { task = t; break }
+                // Attach almost at once, so the app is hardly seen before we hide it until it has
+                // its size. If it then opens another screen over us, onPause puts us back on top
+                if (System.currentTimeMillis() - stableSince > 300) { task = t; break }
             } else {
                 stableKey = key
                 stableSince = System.currentTimeMillis()
             }
-            Thread.sleep(250)
+            Thread.sleep(100)
         }
         val t = task ?: throw IllegalStateException("$pkg didn't settle into a task")
         val out = am("start", "--task", t.id.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
@@ -46,6 +48,9 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
         Log.e(TAG, "hostIn failed", t)
         "failed: ${t.javaClass.simpleName}: ${t.message}"
     }
+
+    override fun hasTask(pkg: String): Boolean =
+        runCatching { tasks(50).any { it.top?.packageName == pkg } }.getOrDefault(false)
 
     override fun rehost(taskId: Int, hostComponent: String): String = try {
         val top = tasks(1).firstOrNull()
@@ -79,6 +84,7 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
     }
     @Volatile private var touchpadThread: Thread? = null
 
+    @Synchronized
     override fun watchTouchpad(listener: ITouchpadListener): String {
         stopTouchpad()
         val device = touchpadDevice() ?: return "no touchpad found"
@@ -88,6 +94,7 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
         return "watching ${device.path}"
     }
 
+    @Synchronized
     override fun stopTouchpad() {
         touchpadThread?.interrupt()
         touchpadThread = null
@@ -121,7 +128,8 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
         try {
             java.io.FileInputStream(device).use { input ->
                 val buffer = java.nio.ByteBuffer.wrap(event).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                while (!Thread.currentThread().isInterrupted) {
+                // A blocked read ignores the interrupt, so a replaced reader stops at its next event
+                while (touchpadThread === Thread.currentThread()) {
                     var read = 0
                     while (read < 24) {
                         val n = input.read(event, read, 24 - read)

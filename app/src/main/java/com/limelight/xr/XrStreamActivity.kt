@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
 import android.util.Log
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -97,6 +98,8 @@ open class XrStreamActivity : ComponentActivity() {
     private var sceneReady = false
     private lateinit var rig: Entity
     private lateinit var handle: PanelEntity
+    private var gesturesPanel: PanelEntity? = null
+    private var gesturesChip: TextView? = null
     private var appPxPerMeter = APP_PX_PER_METER
     private var appMovable: MovableComponent? = null
     private val attachAppMovable = Runnable {
@@ -136,6 +139,11 @@ open class XrStreamActivity : ComponentActivity() {
     private var headTracking = false
     private var handTracking = false
     private var basePos = Vector3(0f, 0f, 0f)
+    private var followPos = Vector3(0f, 0f, 0f)
+    private var following = false
+    private var rigInitializedAt = 0L
+    private var followingHeight = false
+    private var heightOffSince = 0L
     private var baseYaw = 0f
     private var targetYaw = 0f
     private var turnedSince = 0L
@@ -151,6 +159,7 @@ open class XrStreamActivity : ComponentActivity() {
     private var lastHandleTap = 0L
 
     // Two-hand pinch held still recenters
+    private var bothPinchedLast = 0L
     private var bothPinchedSince = 0L
     private var bothPinchFired = false
 
@@ -177,10 +186,9 @@ open class XrStreamActivity : ComponentActivity() {
         if (isHosted) {
             // The app's window under us is the main panel: ours draws nothing and passes touch
             // through (at most 0.8 alpha, or untrusted-touch occlusion drops it); the bar
-            // becomes a panel of its own.
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            )
+            // becomes a panel of its own. It stays focusable: we're the focused app, and a key
+            // with no focused window to go to freezes input for us (an ANR)
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
             window.attributes = window.attributes.apply { alpha = 0f }
         } else {
             setContentView(root)
@@ -213,6 +221,14 @@ open class XrStreamActivity : ComponentActivity() {
             panels += StreamPanel("Left", LeftStreamService::class.java, -1)
             panels += StreamPanel("Right", RightStreamService::class.java, 1)
             handle = createHandle()
+            gesturesPanel = createGesturesPanel()
+            // A system recenter moves the origin everything is placed in: place it all again
+            session.scene.activitySpace.addOriginChangedListener(mainExecutor) {
+                Log.i(TAG, "activity space origin changed")
+                // The system settles the origin once just after we start: not worth a toast
+                if (rigInitialized) realign("the system moved the origin (system recenter)",
+                    quiet = SystemClock.elapsedRealtime() - rigInitializedAt < 15_000)
+            }
             sceneReady = true
             layoutPanels()
         } catch (t: Throwable) {
@@ -227,16 +243,20 @@ open class XrStreamActivity : ComponentActivity() {
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) enableTracking() else trackingPermissions.launch(missing.toTypedArray())
 
-        lifecycleScope.launch {
-            var last = SystemClock.elapsedRealtime()
-            while (true) {
-                delay(16)
+        // On the display's frame clock, so the screens move in even steps
+        var lastFrame = 0L
+        val frame = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (isDestroyed) return
+                val dt = if (lastFrame == 0L) 0.016f else ((frameTimeNanos - lastFrame) / 1e9f).coerceIn(0f, 0.1f)
+                lastFrame = frameTimeNanos
                 val now = SystemClock.elapsedRealtime()
-                updateRig((now - last) / 1000f, now)
+                updateRig(dt, now)
                 checkHands(now)
-                last = now
+                Choreographer.getInstance().postFrameCallback(this)
             }
         }
+        Choreographer.getInstance().postFrameCallback(frame)
     }
 
     private var stoppedAt = 0L
@@ -302,8 +322,14 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun exit() {
         panels.forEach { it.release() }
-        // Hosted, the task is the app's own: leave it running
-        if (isHosted) finish() else finishAndRemoveTask()
+        // Hosted, the task is the app's own: leave it running, out of sight. Finishing first
+        // keeps onPause from putting us back on top
+        if (isHosted) {
+            finish()
+            moveTaskToBack(true)
+        } else {
+            finishAndRemoveTask()
+        }
     }
 
     // ---- Third window: another app's window as the Full Space main panel ----
@@ -330,7 +356,13 @@ open class XrStreamActivity : ComponentActivity() {
             ?: return status("${appLabel(pkg)} can't be opened")
         status("Opening ${appLabel(pkg)}…")
         val started = shell.withService { s ->
-            runOnUiThread { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            // Open it at the size it'll have once attached, so it doesn't jump from its default
+            val bounds = android.graphics.Rect(0, 0, (settings.appWidth * SYSTEM_PX_PER_METER).toInt(),
+                (settings.appHeight * SYSTEM_PX_PER_METER).toInt())
+            val options = android.app.ActivityOptions.makeBasic().setLaunchBounds(bounds).toBundle()
+            // Already running: attach to it as it is. Its launcher would open a tablet-sized
+            // screen first, which the headset shows before we can hide it
+            if (!s.hasTask(pkg)) runOnUiThread { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options) }
             s.enableAccessibility("$packageName/${AppTypingService::class.java.name}")
             val result = s.hostIn(pkg, hostedComponent())
             Log.i(TAG, "third window: $result")
@@ -381,7 +413,25 @@ open class XrStreamActivity : ComponentActivity() {
         val initialMeters = window.size.width
         if (initialMeters > 0f) appPxPerMeter = window.sizeInPixels.width / initialMeters
         Log.d(TAG, "app window ${window.sizeInPixels} px, ${window.size} m, $appPxPerMeter px/m")
+        // The app opens at its own default size: keep it hidden until our size has landed, so
+        // it appears at the size it stays
+        window.setAlpha(0f)
         setAppSize(settings.appWidth, settings.appHeight)
+        val wanted = window.sizeInPixels
+        val shownBy = SystemClock.elapsedRealtime() + 2500
+        main.post(object : Runnable {
+            override fun run() {
+                if (isDestroyed) return
+                val now = window.sizeInPixels
+                val landed = abs(now.width - wanted.width) <= 2 && abs(now.height - wanted.height) <= 2
+                if (landed || SystemClock.elapsedRealtime() > shownBy) {
+                    // A frame more for the app to draw at the new size
+                    main.postDelayed({ if (!isDestroyed) window.setAlpha(1f) }, 150)
+                } else {
+                    main.postDelayed(this, 50)
+                }
+            }
+        })
         status("${appLabel(pkg)} is the third window")
     }
 
@@ -476,13 +526,16 @@ open class XrStreamActivity : ComponentActivity() {
             setPadding(22, 14, 22, 14)
             addView(menuChip)
             addView(XrUi.spacer(context))
-            addView(XrUi.chip(context, "⟲  Recenter") { recenter() })
+            addView(XrUi.chip(context, "⟲  Recenter") { recenter("Recenter button") })
             addView(XrUi.spacer(context))
             addView(keyboardChip)
             addView(XrUi.spacer(context))
             addView(pointerChip)
             addView(XrUi.spacer(context))
             addView(rightClickChip)
+            addView(XrUi.spacer(context))
+            gesturesChip = XrUi.chip(context, "✋  Gestures") { toggleGestures() }
+            addView(gesturesChip)
             if (isHosted) {
                 keysChip = XrUi.chip(context, "Keys → PC") { setKeysToApp(!keysToApp) }
                 addView(XrUi.spacer(context))
@@ -494,6 +547,91 @@ open class XrStreamActivity : ComponentActivity() {
     }
 
     private fun toggleMenu() = setMenuOpen(!menuOpen)
+
+    private var gesturesOpen = false
+
+    private fun toggleGestures() = setGesturesOpen(!gesturesOpen)
+
+    private fun setGesturesOpen(open: Boolean) {
+        gesturesOpen = open
+        gesturesChip?.background = XrUi.pressable(if (open) XrUi.ACCENT else XrUi.CHIP, 999f)
+        if (open) fillGestures()
+        gesturesPanel?.setEnabled(open)
+        applyRig()
+    }
+
+    private lateinit var gesturesHolder: FrameLayout
+
+    /** The list follows the pointer mode, so it's built each time it opens. */
+    private fun fillGestures() {
+        fun column(title: String, lines: List<Pair<String, String>>) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(XrUi.text(context, title, 18f, bold = true).apply { setPadding(0, 14, 0, 10) })
+            for ((gesture, effect) in lines) {
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 5, 0, 5)
+                    addView(XrUi.text(context, gesture, 15f),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f))
+                    addView(XrUi.text(context, effect, 15f, XrUi.MUTED),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                })
+            }
+        }
+        val mode = settings.pointerMode
+        val hands = column("Hands", listOf(
+            "Point" to "aim the cursor",
+            "Index pinch" to "click",
+            "Index pinch, move" to listOf("drag", "scroll", "move the cursor")[mode],
+        ) + (if (mode == POINTER_MOUSE) emptyList() else listOf(
+            "Index pinch, hold still" to "drag",
+        )) + listOf(
+            "Middle pinch" to "right-click",
+            "Middle pinch, move" to "scroll",
+            "Index pinch both hands, hold" to "recenter",
+        ))
+        val pad = column("Puck touchpad", listOf(
+            "Slide one finger" to "move the cursor",
+            "Click" to "click",
+            "Click and hold, slide" to "drag",
+            "Slide two fingers" to "scroll",
+            "Tap two fingers" to "right-click",
+        )).apply {
+            addView(column("Keyboard", listOf(
+                "Ctrl+Alt+R" to "recenter",
+                "Ctrl+Alt+M" to "menu",
+            )))
+        }
+        val pill = column("Pill above the screens", listOf(
+            "Drag left half" to "swing around you",
+            "Drag right half" to "slide",
+            "+ slide a second finger" to "nearer / farther",
+            "+ push or pull your hand" to "nearer / farther",
+            "Tap twice" to "recenter",
+        ))
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = XrUi.rounded(Color.argb(235, 22, 24, 31), 36f, Color.argb(60, 255, 255, 255))
+            setPadding(40, 18, 40, 26)
+            addView(hands, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f))
+            addView(XrUi.spacer(context, 40, 1))
+            addView(pad, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(XrUi.spacer(context, 40, 1))
+            addView(pill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        gesturesHolder.removeAllViews()
+        gesturesHolder.addView(card)
+    }
+
+    /** A card under the toolbar listing the hand, touchpad and pill gestures. */
+    private fun createGesturesPanel(): PanelEntity {
+        gesturesHolder = FrameLayout(this)
+        val view = gesturesHolder
+        val entity = PanelEntity.create(session, view, IntSize2d(GESTURES_WIDTH, GESTURES_HEIGHT), "gestures",
+            Pose(), session.scene.activitySpace)
+        entity.setEnabled(false)
+        return entity
+    }
 
     private fun setMenuOpen(open: Boolean) {
         menuOpen = open
@@ -511,10 +649,11 @@ open class XrStreamActivity : ComponentActivity() {
         val left = MenuColumn(this).apply {
             section("View")
             buttons(listOf(
-                "⟲  Recenter" to { recenter() },
+                "⟲  Recenter" to { recenter("menu Recenter") },
                 "Reset layout" to { resetLayout() },
                 "Swap displays" to { swapDisplays() },
-            ))
+                "Realign pointer" to { realign("menu Realign pointer") },
+            ), perRow = 2)
             choice("Follow", listOf("Walking", "Fixed"), if (walking) 0 else 1,
                 hint = if (headTracking) "Walking keeps the screens with you" else "Needs head tracking") {
                 setWalking(it == 0)
@@ -622,7 +761,7 @@ open class XrStreamActivity : ComponentActivity() {
             section("Gestures")
             note(
                 "Pinch: click   ·   Pinch and move: " + listOf("drag", "scroll", "move cursor")[settings.pointerMode] +
-                    "\nPinch and hold still: " + listOf("scroll", "drag", "drag")[settings.pointerMode] +
+                    (if (settings.pointerMode == POINTER_MOUSE) "" else "\nPinch and hold still: drag") +
                     "\nPinch with both hands and hold: recenter" +
                     "\nBar above the screens: drag to move, tap twice to recenter" +
                     "\nKeyboard: Ctrl+Alt+R recenter · Ctrl+Alt+M menu"
@@ -655,6 +794,12 @@ open class XrStreamActivity : ComponentActivity() {
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             .apply { bottomMargin = 16 })
+    }
+
+    /** Says why the screens moved, on the toolbar and as a toast. */
+    private fun announce(text: String) {
+        status(text)
+        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun status(text: String) {
@@ -711,7 +856,7 @@ open class XrStreamActivity : ComponentActivity() {
         settings.appPose = null
         userOffset = Pose()
         layoutChanged()
-        recenter()
+        recenter("Reset layout")
     }
 
     private fun swapDisplays() {
@@ -760,12 +905,20 @@ open class XrStreamActivity : ComponentActivity() {
     // ---- Move handle above the screens ----
 
     private fun createHandle(): PanelEntity {
-        val view = TextView(this).apply {
-            text = "⠿   drag to move  ·  tap twice to recenter   ⠿"
+        // Left half swings the screens around you, right half slides them; tap twice to recenter
+        fun half(label: String) = TextView(this).apply {
+            text = label
             textSize = 15f
             setTextColor(XrUi.MUTED)
             gravity = Gravity.CENTER
+        }
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             background = XrUi.rounded(Color.argb(215, 30, 33, 42), 999f, Color.argb(70, 255, 255, 255))
+            addView(half("⟲   swing"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addView(View(context).apply { setBackgroundColor(Color.argb(70, 255, 255, 255)) },
+                LinearLayout.LayoutParams(2, ViewGroup.LayoutParams.MATCH_PARENT).apply { setMargins(0, 14, 0, 14) })
+            addView(half("slide   ✥"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         }
         // The panel is taller than the pill so it's easy to grab; the margin is transparent
         val holder = FrameLayout(this).apply {
@@ -779,6 +932,7 @@ open class XrStreamActivity : ComponentActivity() {
     }
 
     private var handleGrabOrigin = Vector3(0f, 0f, 0f)
+    private var handleSliding = false  // grabbed on the pill's right half: slide, don't swing
     private var handleLastOrigin = Vector3(0f, 0f, 0f)
     private var handleLastDirection = Vector3(0f, 0f, -1f)
     private var handleTouchDepth = 0f  // meters added by a second finger on the touchpad
@@ -802,16 +956,22 @@ open class XrStreamActivity : ComponentActivity() {
         val start = handleGrabPoint ?: return
         val now = handleLastOrigin + handleLastDirection.toNormalized() * handleGrabDistance
         val pivot = handleGrabPivot
+        if (handleSliding) {
+            // Flat: the screens follow the ray's movement without turning, plus any push
+            val grabbed = (start - pivot).length
+            val push = touchAndHandPush().coerceIn(0.4f - grabbed, 6f - grabbed)
+            val toward = (start - pivot).toNormalized()
+            val newRig = Pose(handleGrabRig.translation + (now - start) + toward * push, handleGrabRig.rotation)
+            userOffset = basePose().inverse.compose(newRig)
+            applyRig()
+            return
+        }
         val turn = angleDiff(yawToward(pivot, now), yawToward(pivot, start))
         val tilt = elevation(now - pivot) - elevation(start - pivot)
         val heading = yawToward(pivot, now)
         val spin = axisAngle(Vector3(cos(heading), 0f, -sin(heading)), tilt) * yawQuat(turn)
         val offset = spin * (handleGrabRig.translation - pivot)
-        var push = handleTouchDepth
-        // The hand ray starts near your head, so pushing your hand barely moves it: use the palm
-        val palmStart = handleGrabPalm
-        val palmNow = palmPosition(handleGrabHand)
-        if (palmStart != null && palmNow != null) push += (palmNow - palmStart).dot(handleGrabDirection) * HANDLE_PUSH_GAIN
+        var push = touchAndHandPush()
         // The rig's origin sits at your head, not at the screens: push along the line from your
         // head to the pill, keeping the pill between 0.4 and 6 m away
         val grabbed = (start - pivot).length
@@ -823,6 +983,16 @@ open class XrStreamActivity : ComponentActivity() {
     }
     private var handleGrabPivot = Vector3(0f, 0f, 0f)
     private var handleGrabDirection = Vector3(0f, 0f, -1f)
+
+    /** Meters to push the screens away (negative: closer), from a second finger or the grabbing hand. */
+    private fun touchAndHandPush(): Float {
+        var push = handleTouchDepth
+        // The hand ray starts near your head, so pushing your hand barely moves it: use the palm
+        val palmStart = handleGrabPalm
+        val palmNow = palmPosition(handleGrabHand)
+        if (palmStart != null && palmNow != null) push += (palmNow - palmStart).dot(handleGrabDirection) * HANDLE_PUSH_GAIN
+        return push
+    }
 
     /** Angle of [v] above the horizontal. */
     private fun elevation(v: Vector3) = atan2(v.y, kotlin.math.hypot(v.x, v.z))
@@ -846,6 +1016,7 @@ open class XrStreamActivity : ComponentActivity() {
                 val hit = event.hitInfoList.firstOrNull { it.inputEntity == handle }?.hitPosition ?: return
                 handleGrabPoint = hit
                 handleGrabOrigin = event.origin
+                handleSliding = handle.getPose(Space.ACTIVITY).inverse.transformPoint(hit).x > 0f
                 handleGrabPivot = headPose()?.translation ?: event.origin
                 handleGrabDirection = event.direction.toNormalized()
                 handleLastOrigin = event.origin
@@ -884,8 +1055,7 @@ open class XrStreamActivity : ComponentActivity() {
                 if (event.action == InputEvent.Action.UP && now - handleMoveStart < 350) {
                     if (now - lastHandleTap < 500) {
                         lastHandleTap = 0
-                        recenter()
-                        status("Recentered")
+                        recenter("double tap on the pill")
                     } else {
                         lastHandleTap = now
                     }
@@ -924,11 +1094,27 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun currentRigPose() = basePose().compose(userOffset)
 
-    private fun recenter() {
+    /** Places everything again around you, keeping where you dragged the screens. */
+    private fun realign(reason: String, quiet: Boolean = false) {
+        val offset = userOffset
+        recenter(reason, keepsOffset = true, quiet = quiet)
+        userOffset = offset
+        settings.rigOffset = offset
+        layoutPanels()
+        applyRig()
+    }
+
+    private fun recenter(reason: String, keepsOffset: Boolean = false, quiet: Boolean = false) {
+        val text = (if (keepsOffset) "Realigned: " else "Recentered: ") + reason
+        if (quiet) Log.i(TAG, text) else announce(text)
         userOffset = Pose()
         settings.rigOffset = null
         val head = headPose() ?: return applyRig()
         basePos = head.translation
+        followPos = basePos
+        following = false
+        followingHeight = false
+        heightOffSince = 0
         baseYaw = yawOf(head)
         targetYaw = baseYaw
         turnedSince = 0
@@ -940,7 +1126,8 @@ open class XrStreamActivity : ComponentActivity() {
         if (!rigInitialized) {
             rigInitialized = headPose() != null || !headTracking
             if (rigInitialized) {
-                recenter()
+                rigInitializedAt = SystemClock.elapsedRealtime()
+                recenter("app start", quiet = true)
                 // Back where the user last dragged the screens, relative to where they look
                 settings.rigOffset?.let { userOffset = it; settings.rigOffset = it; applyRig() }
             }
@@ -948,8 +1135,34 @@ open class XrStreamActivity : ComponentActivity() {
         }
         if (!walking) return
         val head = headPose() ?: return
-        val follow = 1f - exp(-dt / 0.25f)
-        basePos = lerp(basePos, head.translation, follow)
+        // Follow along the floor only (the height stays where it was recentered, so steps
+        // don't bob the screens), only once you've moved off, and through two smoothing
+        // stages, so neither tracking noise nor head sway shakes them
+        // Height: steps bob a few cm and spring back; sitting, standing and stairs move it for good
+        val rise = head.translation.y - basePos.y
+        if (abs(rise) > HEIGHT_START) {
+            if (heightOffSince == 0L) heightOffSince = now
+            if (now - heightOffSince > HEIGHT_DELAY_MS) followingHeight = true
+        } else {
+            heightOffSince = 0
+        }
+        if (followingHeight) {
+            val y = basePos.y + rise * (1f - exp(-dt / 0.4f))
+            basePos = Vector3(basePos.x, y, basePos.z)
+            followPos = Vector3(followPos.x, y, followPos.z)
+            if (abs(rise) < FOLLOW_STOP) followingHeight = false
+        }
+        val target = Vector3(head.translation.x, basePos.y, head.translation.z)
+        val away = (target - basePos).length
+        if (!following && away > FOLLOW_START) following = true
+        if (following && away < FOLLOW_STOP && walkVelocity.length < 0.1f) following = false
+        if (following) {
+            val follow = 1f - exp(-dt / 0.3f)
+            followPos = lerp(followPos, target, follow)
+            basePos = lerp(basePos, followPos, follow)
+        } else {
+            followPos = basePos
+        }
 
         // Heading follows the way you walk, not the way you look: smoothed horizontal velocity,
         // counted only while walking steadily and roughly forward (not backing up or sidestepping)
@@ -967,6 +1180,7 @@ open class XrStreamActivity : ComponentActivity() {
                 abs(angleDiff(walkYaw, targetYaw)) > settings.turnDegrees
             ) {
                 targetYaw = walkYaw
+                announce("Turned: following your walking direction")
             }
         } else {
             walkingSince = 0
@@ -986,6 +1200,11 @@ open class XrStreamActivity : ComponentActivity() {
         val height = if (barPxPerMeter > 0f) pixels / barPxPerMeter else barPanel.size.height
         val z = -settings.distance + if (menuOpen) 0.45f else 0.25f
         barPanel.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height / 2, z))))
+        gesturesPanel?.takeIf { gesturesOpen }?.let { g ->
+            // Under the toolbar, out of the way of the screens and the menu
+            val h = if (barPxPerMeter > 0f) GESTURES_HEIGHT / barPxPerMeter else g.size.height
+            g.setPose(rigPose.compose(Pose(Vector3(0f, barBottom - 0.03f - h / 2, -settings.distance + 0.25f))))
+        }
         if (isHosted) session.scene.mainPanelEntity.setPose(rigPose.compose(appLocalPose()))
     }
 
@@ -1021,18 +1240,22 @@ open class XrStreamActivity : ComponentActivity() {
         val right = runCatching { Hand.right(session) }.getOrNull()
         checkMiddlePinch("left", left, now)
         checkMiddlePinch("right", right, now)
-        val both = isPinching(left) && isPinching(right)
-        if (!both) {
+        val both = recenterPinch(left) && recenterPinch(right)
+        if (both) bothPinchedLast = now
+        // Tracking drops a hand for a moment now and then: a short gap while a hand is lost
+        // doesn't end the hold, but a tracked hand that isn't pinching ends it at once
+        val handLost = !isTracked(left) || !isTracked(right)
+        if (!both && (!handLost || now - bothPinchedLast > 400)) {
             bothPinchedSince = 0
             bothPinchFired = false
             return
         }
+        if (!both) return
         if (bothPinchedSince == 0L) bothPinchedSince = now
-        if (!bothPinchFired && now - bothPinchedSince > 700) {
+        if (!bothPinchFired && now - bothPinchedSince > 1000) {
             bothPinchFired = true
             panels.forEach { it.cancelGesture() }
-            recenter()
-            status("Recentered")
+            recenter("both hands pinched and held")
         }
     }
 
@@ -1137,18 +1360,33 @@ open class XrStreamActivity : ComponentActivity() {
         val thumb = state.handJoints[HandJointType.THUMB_TIP] ?: return null
         val middle = state.handJoints[HandJointType.MIDDLE_TIP]?.translation ?: return null
         val index = state.handJoints[HandJointType.INDEX_TIP]?.translation ?: return null
-        if ((thumb.translation - middle).length > 0.02f || (thumb.translation - index).length < 0.035f) return null
+        // Tracked fingertips read 2-3.5 cm apart even when touching; the index finger must be
+        // clearly farther, so an index pinch isn't taken for a middle one
+        val toMiddle = (thumb.translation - middle).length
+        if (toMiddle > MIDDLE_PINCH || (thumb.translation - index).length < toMiddle + 0.015f) return null
         return runCatching {
             session.scene.perceptionSpace.transformPoseTo(thumb, session.scene.activitySpace).translation
         }.getOrNull()
     }
 
-    private fun isPinching(hand: Hand?): Boolean {
+    private fun isTracked(hand: Hand?) = hand?.state?.value?.trackingState == TrackingState.TRACKING
+
+    /** A firm index pinch with the hand raised in front of you, not resting at your side. */
+    private fun recenterPinch(hand: Hand?): Boolean {
+        if (!isPinching(hand, RECENTER_PINCH)) return false
+        val palm = palmPosition(hand) ?: return false
+        val head = headPose()?.translation ?: return true
+        return palm.y > head.y - 0.45f
+    }
+
+    private fun isPinching(hand: Hand?, threshold: Float = INDEX_PINCH): Boolean {
         val state = hand?.state?.value ?: return false
         if (state.trackingState != TrackingState.TRACKING) return false
         val thumb = state.handJoints[HandJointType.THUMB_TIP]?.translation ?: return false
         val index = state.handJoints[HandJointType.INDEX_TIP]?.translation ?: return false
-        return (thumb - index).length < 0.02f
+        val middle = state.handJoints[HandJointType.MIDDLE_TIP]?.translation ?: return false
+        val toIndex = (thumb - index).length
+        return toIndex < threshold && (thumb - middle).length > toIndex + 0.01f
     }
 
     // ---- Keyboard and wheel: keys go to the left display's session (the PC's own focus decides) ----
@@ -1172,7 +1410,7 @@ open class XrStreamActivity : ComponentActivity() {
         val down = event.action == KeyEvent.ACTION_DOWN
         if (event.isCtrlPressed && event.isAltPressed) {
             when (event.keyCode) {
-                KeyEvent.KEYCODE_R -> { if (down) main.post { recenter() }; return true }
+                KeyEvent.KEYCODE_R -> { if (down) main.post { recenter("Ctrl+Alt+R") }; return true }
                 KeyEvent.KEYCODE_M -> { if (down) main.post { toggleMenu() }; return true }
             }
         }
@@ -1387,7 +1625,7 @@ open class XrStreamActivity : ComponentActivity() {
         }
 
         // ---- Ray input ----
-        // Mouse:    hover moves the cursor; pinch = click; pinch+move = drag; pinch held still = scroll
+        // Mouse:    hover moves the cursor; pinch = click; pinch+move = drag
         // Touch:    hover moves the cursor; pinch = click; pinch+move = scroll; pinch held still = drag
         // Trackpad: cursor moves only with pinch+move (relative); pinch = click; pinch held still = drag
 
@@ -1395,7 +1633,7 @@ open class XrStreamActivity : ComponentActivity() {
             val hit = event.hitInfoList.firstOrNull { it.inputEntity == entity }
             trackPointer(event, this, hit != null)
             if (hit == null) {
-                if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) endPress()
+                if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) panels.forEach { it.endPress() }
                 // A drag that leaves this screen carries on across the other one: both sessions
                 // drive the PC's one mouse, so the button stays held
                 else if (mouseButtonHeld != 0 && event.action == InputEvent.Action.MOVE) dragOnto(event)
@@ -1414,7 +1652,16 @@ open class XrStreamActivity : ComponentActivity() {
                 }
                 return
             }
-            val (x, y) = toPixels(hit.hitPosition ?: return)
+            val releasing = event.action == InputEvent.Action.UP || event.action == InputEvent.Action.CANCEL
+            val hitPosition = hit.hitPosition
+            if (hitPosition == null || (releasing && mouseButtonHeld == 0 && gesture == Gesture.IDLE)) {
+                // A release after a drag crossed screens can come with no hit point, or land on the
+                // other screen: let go of the button wherever it's held
+                if (releasing) panels.forEach { it.endPress() }
+                return
+            }
+            val (x, y) = toPixels(hitPosition)
+            checkAlignment(x, y, event)
             lastHoverPanel = this
             val w = settings.width
             val h = settings.height
@@ -1454,8 +1701,8 @@ open class XrStreamActivity : ComponentActivity() {
                                     POINTER_TOUCH -> Gesture.SCROLL
                                     else -> Gesture.TRACK
                                 }
-                                held -> gesture = when (mode) {
-                                    POINTER_MOUSE -> Gesture.SCROLL
+                                // Mouse: holding still changes nothing; scroll is the middle pinch
+                                held && mode != POINTER_MOUSE -> gesture = when (mode) {
                                     POINTER_TOUCH -> { pressButton(); Gesture.DRAG }
                                     else -> { pressButton(); Gesture.TRACK }
                                 }
@@ -1485,6 +1732,18 @@ open class XrStreamActivity : ComponentActivity() {
                 InputEvent.Action.CANCEL -> endPress()
                 else -> Unit
             }
+        }
+
+        private var lastMisalignLog = 0L
+
+        /** Logs when the hit point and the ray disagree about where the pointer is. */
+        private fun checkAlignment(x: Int, y: Int, event: InputEvent) {
+            val (rx, ry) = rayToPixels(event.origin, event.direction) ?: return
+            if (abs(rx - x) < settings.width / 20 && abs(ry - y) < settings.height / 20) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastMisalignLog < 2000) return
+            lastMisalignLog = now
+            Log.w(TAG, "$name: pointer misaligned: hit ($x, $y) ray ($rx, $ry) source ${event.source}")
         }
 
         private fun dragOnto(event: InputEvent) {
@@ -1561,7 +1820,7 @@ open class XrStreamActivity : ComponentActivity() {
             return MouseButtonPacket.BUTTON_RIGHT.toInt()
         }
 
-        private fun endPress() {
+        fun endPress() {
             if (mouseButtonHeld != 0) {
                 val button = mouseButtonHeld
                 call { mouseButton(false, button) }
@@ -1590,6 +1849,7 @@ open class XrStreamActivity : ComponentActivity() {
         const val EXTRA_HOSTED_APP = "hosted_app"
         const val EXTRA_NO_THIRD_WINDOW = "com.limelight.xr.NO_THIRD_WINDOW"
         private const val APP_PX_PER_METER = 1600f
+        private const val SYSTEM_PX_PER_METER = 2550f  // what the system's own windows measure
         private const val TAG = "MoonlightXR"
         private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
         private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
@@ -1597,10 +1857,19 @@ open class XrStreamActivity : ComponentActivity() {
         private const val BAR_WIDTH = 1500
         private const val BAR_HEIGHT = 120
         private const val MENU_HEIGHT = 980
+        private const val GESTURES_WIDTH = 1500
+        private const val GESTURES_HEIGHT = 470
         private const val TOUCHPAD_SCROLL = 1.2f  // wheel units per touchpad unit (25 per mm)
         private const val HAND_SCROLL = 8000f  // wheel units per meter: a notch per 1.5 cm
         private const val TOUCHPAD_DEPTH = 0.002f  // meters per touchpad unit (25 per mm) of finger centroid
         private const val HANDLE_PUSH_GAIN = 3f  // screen distance per meter the hand pushes along the ray
+        private const val INDEX_PINCH = 0.03f  // thumb to index tip, as tracked, when pinched
+        private const val MIDDLE_PINCH = 0.035f
+        private const val RECENTER_PINCH = 0.025f  // firmer, so resting hands don't recenter
+        private const val FOLLOW_START = 0.15f  // meters you move off before the screens start to follow
+        private const val FOLLOW_STOP = 0.03f
+        private const val HEIGHT_START = 0.12f  // meters your head rises or drops before the screens follow
+        private const val HEIGHT_DELAY_MS = 500L  // ...and for how long, so step bob never counts
         private const val WALK_SPEED = 0.35f  // m/s of steady walking before the heading follows it
         private const val QUAD_WIDTH = 1.4f
         private const val QUAD_HEIGHT = QUAD_WIDTH * 9f / 16f

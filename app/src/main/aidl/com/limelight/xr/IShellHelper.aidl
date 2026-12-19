@@ -22,4 +22,7 @@ interface IShellHelper {
     String watchTouchpad(ITouchpadListener listener) = 4;
 
     void stopTouchpad() = 5;
+
+    // Whether pkg already has a running task, so it can be attached to without its launcher.
+    boolean hasTask(String pkg) = 6;
 }
