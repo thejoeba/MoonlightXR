@@ -38,16 +38,22 @@ Joey says so). Not yet installed or run on the puck.
 - **Settings:** defaults DP-1 / DP-2, 2560x1440@60, 40 Mbps each, walking on. Stored in
   `xr_settings`.
 
+Verified 2026-12-18 16:10 (headless test, puck asleep): two concurrent sessions against the
+patched Sunshine (`sunshine-xr` user service on the Aurora, X11 capture, VA-API HEVC), one
+on `DisplayPort-0` and one on `DisplayPort-1`, each decoded on the puck in its own process
+at 59–60 fps. Sunshine used ~50% of one core. Debug builds can rerun it with
+`am start -n com.thejoeba.moonlightxr.debug/com.limelight.PcView --ez headless_test true`.
+`android.permission.HEAD_TRACKING` is the right permission (granted via `pm grant`).
+
+Known: while the puck is asleep and locked, `SurfaceEntity.create` blocks the main thread
+(the XR renderer isn't running), so the scene only comes up once the puck is awake.
+
 Unverified, check on first run:
 - `SurfaceEntity.getSurface()` valid right after create, and MediaCodec in the `:right`
   process can render into it
-- `android.permission.HEAD_TRACKING` is the right permission for `ArDevice` pose; if it's
-  denied, walking mode stays off and panels stay where they started
 - Whether hit positions arrive in activity space (ray → pixel mapping in `toPixels`)
 - Whether a physical mouse produces `InputEvent.Source.MOUSE` events on the panels, and
   whether the wheel reaches the activity
-- The Sunshine fork accepting a second concurrent session from the same client with its
-  own `outputName` (fork work in progress)
 
 ## TODO
 1. **First on-device run** (ask before installing): the list above.

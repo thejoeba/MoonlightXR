@@ -17,6 +17,7 @@ import android.os.RemoteException
 import android.os.SystemClock
 import android.text.InputType
 import android.util.Base64
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -87,6 +88,7 @@ class XrStreamActivity : ComponentActivity() {
     private var turnedSince = 0L
     private var rigInitialized = false
 
+    private var headless: HeadlessStreamTest? = null
     private var rightClickArmed = false
     private var lastHoverPanel: StreamPanel? = null
 
@@ -108,18 +110,30 @@ class XrStreamActivity : ComponentActivity() {
 
         setContentView(buildControlBar())
 
+        Log.i(TAG, "target ${target.pcName} ${target.host} app ${target.appName} (${target.appId})")
+        if (com.limelight.BuildConfig.DEBUG && intent.getBooleanExtra("headless_test", false)) {
+            headless = HeadlessStreamTest(this, target, settings).also { it.start() }
+            return
+        }
         val result = Session.create(this)
         if (result !is SessionCreateSuccess) {
             status("XR session failed: $result")
             return
         }
         session = result.session
-        session.scene.requestFullSpaceMode()
-        session.scene.mainPanelEntity.sizeInPixels = IntSize2d(1500, 150)
-
-        rig = Entity.create(session, "rig", Pose())
-        panels += StreamPanel("Left", LeftStreamService::class.java, -1, audio = true)
-        panels += StreamPanel("Right", RightStreamService::class.java, 1, audio = false)
+        try {
+            session.scene.requestFullSpaceMode()
+            session.scene.mainPanelEntity.sizeInPixels = IntSize2d(1500, 150)
+            rig = Entity.create(session, "rig", Pose())
+            Log.i(TAG, "scene ready")
+            panels += StreamPanel("Left", LeftStreamService::class.java, -1, audio = true)
+            panels += StreamPanel("Right", RightStreamService::class.java, 1, audio = false)
+            Log.i(TAG, "panels created")
+        } catch (t: Throwable) {
+            Log.e(TAG, "scene setup failed", t)
+            status("Scene setup failed: $t")
+            return
+        }
         panels.forEach { it.bind() }
 
         if (checkSelfPermission(HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED) {
@@ -139,6 +153,7 @@ class XrStreamActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        headless?.stop()
         main.removeCallbacksAndMessages(null)
         panels.forEach { it.release() }
         super.onDestroy()
@@ -181,7 +196,7 @@ class XrStreamActivity : ComponentActivity() {
     }
 
     private fun status(text: String) {
-        LimeLog.info("XR: $text")
+        Log.i(TAG, text)
         statusView.text = text
     }
 
@@ -364,18 +379,24 @@ class XrStreamActivity : ComponentActivity() {
         init {
             val yaw = -12f * side
             val angle = Math.toRadians(yaw.toDouble()).toFloat()
+            Log.i(TAG, "$name: surface created")
             entity.parent = rig
             entity.setPose(Pose(Vector3(side * 0.74f, 0.05f, -1.6f), yawQuat(angle)))
+            Log.i(TAG, "$name: placed")
             entity.addComponent(MovableComponent.createSystemMovable(session, false))
+            Log.i(TAG, "$name: movable")
             entity.addComponent(InteractableComponent.create(session, mainExecutor) { onRay(it) })
+            Log.i(TAG, "$name: interactable")
             labelEntity = PanelEntity.create(
                 session, label, IntSize2d(900, 110), "$name-status",
                 Pose(Vector3(0f, 0f, 0.01f)), entity,
             )
+            Log.i(TAG, "$name: label")
         }
 
         private val connection = object : ServiceConnection {
             override fun onServiceConnected(component: ComponentName, binder: IBinder) {
+                Log.i(TAG, "$name: service connected")
                 service = IStreamService.Stub.asInterface(binder)
                 running = false
                 maybeStart()
@@ -389,6 +410,7 @@ class XrStreamActivity : ComponentActivity() {
         }
 
         fun bind() {
+            Log.i(TAG, "$name: binding ${serviceClass.simpleName}")
             bindService(Intent(this@XrStreamActivity, serviceClass), connection, Context.BIND_AUTO_CREATE)
         }
 
@@ -472,6 +494,7 @@ class XrStreamActivity : ComponentActivity() {
         }
 
         private fun showLabel(text: String) {
+            Log.i(TAG, text)
             label.text = text
             labelEntity.setEnabled(true)
         }
@@ -581,6 +604,7 @@ class XrStreamActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_NO_AUTOCONNECT = "com.limelight.xr.NO_AUTOCONNECT"
+        private const val TAG = "MoonlightXR"
         private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
         private const val DRAG_SLOP = 0.012f
 

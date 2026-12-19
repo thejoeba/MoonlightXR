@@ -191,7 +191,11 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         if (savedInstanceState == null &&
                 !GlPreferences.readPreferences(this).glRenderer.isEmpty() &&
                 com.limelight.xr.XrStreamActivity.shouldAutoConnect(this, getIntent())) {
-            startActivity(new Intent(this, com.limelight.xr.XrStreamActivity.class));
+            Intent xr = new Intent(this, com.limelight.xr.XrStreamActivity.class);
+            if (getIntent().getExtras() != null) {
+                xr.putExtras(getIntent().getExtras());
+            }
+            startActivity(xr);
             finish();
             return;
         }
