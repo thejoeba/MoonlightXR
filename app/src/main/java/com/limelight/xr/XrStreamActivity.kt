@@ -97,6 +97,23 @@ open class XrStreamActivity : ComponentActivity() {
     private var sceneReady = false
     private lateinit var rig: Entity
     private lateinit var handle: PanelEntity
+    private var appPxPerMeter = APP_PX_PER_METER
+    private var appMovable: MovableComponent? = null
+    private val attachAppMovable = Runnable {
+        if (!isHosted) return@Runnable
+        val window = session.scene.mainPanelEntity
+        appMovable?.let { window.removeComponent(it) }
+        val movable = MovableComponent.createCustomMovable(session, false, mainExecutor,
+            object : EntityMoveListener {
+                override fun onMoveUpdate(e: Entity, ray: Ray, pose: Pose, scale: Float) {
+                    // Proposed pose is in activity space; keep it relative to the rig, upright
+                    val local = currentRigPose().inverse.compose(pose)
+                    settings.appPose = Pose(local.translation, yawQuat(yawOf(local)))
+                    applyRig()
+                }
+            })
+        appMovable = if (window.addComponent(movable)) movable else null
+    }
     private lateinit var target: HostTarget
     private lateinit var settings: XrSettings
     private val panels = mutableListOf<StreamPanel>()
@@ -215,13 +232,24 @@ open class XrStreamActivity : ComponentActivity() {
         }
     }
 
+    private var stoppedAt = 0L
+
+    override fun onStart() {
+        super.onStart()
+        if (stoppedAt != 0L) Log.i(TAG, "back on top after ${SystemClock.elapsedRealtime() - stoppedAt} ms")
+        // Covered by one of the app's screens, the system may have put the app's window (and
+        // our panels) somewhere else meanwhile: put everything back where it belongs
+        if (sceneReady) {
+            for (delayMs in longArrayOf(0, 250, 1000)) main.postDelayed({ layoutPanels(); applyRig() }, delayMs)
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         // One of the app's own screens opened on top of us, hiding our panels: go back on top
         if (isHosted && !isFinishing) {
-            main.postDelayed({
-                shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
-            }, 150)
+            stoppedAt = SystemClock.elapsedRealtime()
+            shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
         }
     }
 
@@ -314,16 +342,12 @@ open class XrStreamActivity : ComponentActivity() {
         AppTypingService.onAppTouched = { main.post { setKeysToApp(true) } }
         keysToApp = false
         val window = session.scene.mainPanelEntity
+        // The system's own pixels-per-meter for this window, before we resize it: sizing it in
+        // pixels with this ratio keeps what the app draws and the system's border the same size
+        val initialMeters = window.size.width
+        if (initialMeters > 0f) appPxPerMeter = window.sizeInPixels.width / initialMeters
+        Log.d(TAG, "app window ${window.sizeInPixels} px, ${window.size} m, $appPxPerMeter px/m")
         setAppSize(settings.appWidth, settings.appHeight)
-        window.addComponent(MovableComponent.createCustomMovable(session, false, mainExecutor,
-            object : EntityMoveListener {
-                override fun onMoveUpdate(e: Entity, ray: Ray, pose: Pose, scale: Float) {
-                    // Proposed pose is in activity space; keep it relative to the rig, upright
-                    val local = currentRigPose().inverse.compose(pose)
-                    settings.appPose = Pose(local.translation, yawQuat(yawOf(local)))
-                    applyRig()
-                }
-            }))
         status("${appLabel(pkg)} is the third window")
     }
 
@@ -334,9 +358,13 @@ open class XrStreamActivity : ComponentActivity() {
         settings.appWidth = w
         settings.appHeight = h
         val window = session.scene.mainPanelEntity
-        window.sizeInPixels = IntSize2d((w * APP_PX_PER_METER).toInt(), (h * APP_PX_PER_METER).toInt())
-        window.size = FloatSize2d(w, h)
+        window.sizeInPixels = IntSize2d((w * appPxPerMeter).toInt(), (h * appPxPerMeter).toInt())
         applyRig()
+        // The move control takes the window's size when it's added, and a resize lands a moment
+        // later, so (re)add it once the new size is in
+        main.removeCallbacks(attachAppMovable)
+        main.postDelayed(attachAppMovable, 600)
+        main.postDelayed(attachAppMovable, 2000)
     }
 
     /** Left of the left screen, turned a bit further toward you, unless the user moved it. */
@@ -701,46 +729,57 @@ open class XrStreamActivity : ComponentActivity() {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 64, Gravity.CENTER))
         }
         val entity = PanelEntity.create(session, holder, IntSize2d(620, 180), "move-handle", Pose(), rig)
-        entity.addComponent(MovableComponent.createCustomMovable(session, false, mainExecutor,
-            object : EntityMoveListener {
-                override fun onMoveStart(e: Entity, ray: Ray, pose: Pose, scale: Float, parent: Entity) {
-                    handleMoveStart = SystemClock.elapsedRealtime()
-                    handleMoved = false
-                }
-
-                override fun onMoveUpdate(e: Entity, ray: Ray, pose: Pose, scale: Float) = moveHandle(pose)
-
-                override fun onMoveEnd(e: Entity, ray: Ray, pose: Pose, scale: Float, parent: Entity?) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (!handleMoved && now - handleMoveStart < 350) {
-                        if (now - lastHandleTap < 500) {
-                            lastHandleTap = 0
-                            recenter()
-                            status("Recentered")
-                        } else {
-                            lastHandleTap = now
-                        }
-                    }
-                }
-            }))
+        // Our own drag rather than the system's move control, which only grabbed in the
+        // transparent margin: the bar's view took the pointer as an ordinary touch
+        entity.addComponent(InteractableComponent.create(session, mainExecutor) { onHandleRay(it, entity) })
         return entity
     }
 
-    /** The system proposes a new handle pose (rig space); move the whole rig so the handle lands there. */
-    private fun moveHandle(proposed: Pose) {
-        val local = handleLocalPose()
-        if (hypot(proposed.translation.x - local.translation.x, proposed.translation.y - local.translation.y) +
-            abs(proposed.translation.z - local.translation.z) > 0.01f
-        ) handleMoved = true
-        if (!handleMoved) return
-        val rigPose = currentRigPose()
-        val wanted = rigPose.compose(proposed)
-        // Keep the rig upright: only the heading of the proposed pose is used
-        val handleWorld = Pose(wanted.translation, yawQuat(yawOf(wanted)))
-        val newRig = handleWorld.compose(Pose(local.translation).inverse)
-        userOffset = basePose().inverse.compose(newRig)
-        settings.rigOffset = userOffset
-        applyRig()
+    private var handleGrabDistance = 0f
+    private var handleGrabPoint: Vector3? = null
+    private var handleGrabRig = Pose()
+
+    /** Drags the rig along with the ray, keeping the grabbed point under it; a quick double tap recenters. */
+    private fun onHandleRay(event: InputEvent, handle: Entity) {
+        when (event.action) {
+            InputEvent.Action.DOWN -> {
+                val hit = event.hitInfoList.firstOrNull { it.inputEntity == handle }?.hitPosition ?: return
+                handleGrabPoint = hit
+                handleGrabDistance = (hit - event.origin).length
+                handleGrabRig = currentRigPose()
+                handleMoveStart = SystemClock.elapsedRealtime()
+                handleMoved = false
+            }
+            InputEvent.Action.MOVE -> {
+                val start = handleGrabPoint ?: return
+                val now = event.origin + event.direction.toNormalized() * handleGrabDistance
+                val delta = now - start
+                if (!handleMoved && delta.length < 0.01f) return
+                handleMoved = true
+                val newRig = Pose(handleGrabRig.translation + delta, handleGrabRig.rotation)
+                userOffset = basePose().inverse.compose(newRig)
+                applyRig()
+            }
+            InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
+                if (handleGrabPoint == null) return
+                handleGrabPoint = null
+                if (handleMoved) {
+                    settings.rigOffset = userOffset
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (event.action == InputEvent.Action.UP && now - handleMoveStart < 350) {
+                    if (now - lastHandleTap < 500) {
+                        lastHandleTap = 0
+                        recenter()
+                        status("Recentered")
+                    } else {
+                        lastHandleTap = now
+                    }
+                }
+            }
+            else -> {}
+        }
     }
 
     // ---- Rig: follows head position, and heading lazily, while walking ----
@@ -985,7 +1024,7 @@ open class XrStreamActivity : ComponentActivity() {
         private val retry = Runnable { maybeStart() }
 
         // Ray gesture state
-        private var gesture = Gesture.IDLE
+        var gesture = Gesture.IDLE
         private var downAt = 0L
         private var downX = 0
         private var downY = 0
@@ -993,7 +1032,8 @@ open class XrStreamActivity : ComponentActivity() {
         private var lastY = 0
         private var scrollRemainder = 0f
         private var hScrollRemainder = 0f
-        private var mouseButtonHeld = 0
+        var mouseButtonHeld = 0
+            private set
 
         init {
             entity.parent = rig
@@ -1122,7 +1162,20 @@ open class XrStreamActivity : ComponentActivity() {
                 if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) endPress()
                 // A drag that leaves this screen carries on across the other one: both sessions
                 // drive the PC's one mouse, so the button stays held
-                else if (gesture == Gesture.DRAG && event.action == InputEvent.Action.MOVE) dragOnto(event)
+                else if (mouseButtonHeld != 0 && event.action == InputEvent.Action.MOVE) dragOnto(event)
+                return
+            }
+            // While a button is held (pinch drag or the trackpad), the system keeps reporting this
+            // screen, with no hit point once the ray leaves it, so follow the ray ourselves, onto
+            // the other screen when it gets there
+            if (mouseButtonHeld != 0 && event.action == InputEvent.Action.MOVE) {
+                val own = rayToPixels(event.origin, event.direction)
+                if (own != null) {
+                    lastHoverPanel = this
+                    call { mousePosition(own.first, own.second, settings.width, settings.height) }
+                } else {
+                    dragOnto(event)
+                }
                 return
             }
             val (x, y) = toPixels(hit.hitPosition ?: return)
@@ -1132,6 +1185,7 @@ open class XrStreamActivity : ComponentActivity() {
             if (event.source == InputEvent.Source.MOUSE) {
                 when (event.action) {
                     InputEvent.Action.DOWN -> {
+                        if (keysToApp) setKeysToApp(false)
                         call { mousePosition(x, y, w, h) }
                         pressButton()
                     }
