@@ -24,6 +24,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -77,7 +78,19 @@ import kotlin.math.sin
  * process ([LeftStreamService], [RightStreamService]); this activity owns the panels' Surfaces,
  * the "rig" that carries them while walking, the control bar and options menu, and all input.
  */
-class XrStreamActivity : ComponentActivity() {
+open class XrStreamActivity : ComponentActivity() {
+
+    /** The third-window app this instance is hosted in (on top of it, in its task), if any. */
+    private val hostedApp: String? by lazy {
+        if (this is XrHostedActivity) intent.getStringExtra(EXTRA_HOSTED_APP) else null
+    }
+    private val isHosted get() = hostedApp != null
+    private lateinit var barPanel: PanelEntity
+    private val shell by lazy { ShellHelper(this) { msg -> runOnUiThread { status(msg) } } }
+    private var keysToApp = false
+    private lateinit var keysChip: TextView
+    private var appPickerOpen = false
+
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var session: Session
@@ -138,7 +151,19 @@ class XrStreamActivity : ComponentActivity() {
         walking = settings.walking
 
         window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        setContentView(buildRoot())
+        val root = buildRoot()
+        if (isHosted) {
+            // The app's window under us is the main panel: ours draws nothing and passes touch
+            // through (at most 0.8 alpha, or untrusted-touch occlusion drops it); the bar
+            // becomes a panel of its own.
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            )
+            window.attributes = window.attributes.apply { alpha = 0f }
+        } else {
+            setContentView(root)
+            if (handOffToThirdWindow()) return
+        }
 
         Log.i(TAG, "target ${target.pcName} ${target.host} app ${target.appName} (${target.appId})")
         if (com.limelight.BuildConfig.DEBUG && intent.getBooleanExtra("headless_test", false)) {
@@ -153,8 +178,15 @@ class XrStreamActivity : ComponentActivity() {
         session = result.session
         try {
             session.scene.requestFullSpaceMode()
-            session.scene.mainPanelEntity.sizeInPixels = IntSize2d(BAR_WIDTH, BAR_HEIGHT)
             rig = Entity.create(session, "rig", Pose(), session.scene.activitySpace)
+            barPanel = if (isHosted) {
+                PanelEntity.create(session, root, IntSize2d(BAR_WIDTH, BAR_HEIGHT), "controls", Pose(),
+                    session.scene.activitySpace)
+            } else {
+                session.scene.mainPanelEntity
+            }
+            barPanel.sizeInPixels = IntSize2d(BAR_WIDTH, BAR_HEIGHT)
+            if (isHosted) setUpAppWindow()
             panels += StreamPanel("Left", LeftStreamService::class.java, -1)
             panels += StreamPanel("Right", RightStreamService::class.java, 1)
             handle = createHandle()
@@ -183,7 +215,23 @@ class XrStreamActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // One of the app's own screens opened on top of us, hiding our panels: go back on top
+        if (isHosted && !isFinishing) {
+            main.postDelayed({
+                shell.withService { s -> Log.i(TAG, s.rehost(taskId, hostedComponent())) }
+            }, 700)
+        }
+    }
+
     override fun onDestroy() {
+        if (isHosted) {
+            if (AppTypingService.hostedPackage == hostedApp) AppTypingService.hostedPackage = null
+            AppTypingService.keySink = null
+            AppTypingService.onAppTouched = null
+        }
+        shell.release()
         headless?.stop()
         main.removeCallbacksAndMessages(null)
         panels.forEach { it.release() }
@@ -192,7 +240,122 @@ class XrStreamActivity : ComponentActivity() {
 
     private fun exit() {
         panels.forEach { it.release() }
-        finishAndRemoveTask()
+        // Hosted, the task is the app's own: leave it running
+        if (isHosted) finish() else finishAndRemoveTask()
+    }
+
+    // ---- Third window: another app's window as the Full Space main panel ----
+
+    private fun hostedComponent() = "$packageName/${XrHostedActivity::class.java.name}"
+
+    /**
+     * When a third-window app is picked, opens it and has the Shizuku helper start the hosted
+     * scene on top of it in its task; this instance then goes away. False to carry on here.
+     */
+    private fun handOffToThirdWindow(): Boolean {
+        val pkg = settings.thirdApp ?: return false
+        if (intent.getBooleanExtra(EXTRA_NO_THIRD_WINDOW, false)) return false
+        if (!ShellHelper.available()) {
+            status("Third window needs Shizuku running; showing the PC only")
+            return false
+        }
+        openThirdWindow(pkg)
+        return true
+    }
+
+    private fun openThirdWindow(pkg: String) {
+        val launch = packageManager.getLaunchIntentForPackage(pkg)
+            ?: return status("${appLabel(pkg)} can't be opened")
+        status("Opening ${appLabel(pkg)}…")
+        val started = shell.withService { s ->
+            runOnUiThread { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            s.enableAccessibility("$packageName/${AppTypingService::class.java.name}")
+            val result = s.hostIn(pkg, hostedComponent())
+            Log.i(TAG, "third window: $result")
+            runOnUiThread {
+                if (result.startsWith("ok")) {
+                    if (isHosted) finish() else finishAndRemoveTask()
+                } else {
+                    status("Couldn't open the third window: $result")
+                }
+            }
+        }
+        if (!started) status("Third window needs Shizuku running")
+    }
+
+    private fun closeThirdWindow() {
+        settings.thirdApp = null
+        if (!isHosted) return rebuildMenu()
+        startActivity(Intent(this, XrStreamActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtras(intent.extras ?: Bundle())
+            .putExtra(EXTRA_NO_THIRD_WINDOW, true))
+        finish()
+    }
+
+    private fun appLabel(pkg: String) = runCatching {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    }.getOrDefault(pkg)
+
+    private fun launcherApps(): List<Pair<String, String>> {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(query, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
+            .filter { it.first != packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+    }
+
+    /** The app's window rides with the rig, can be dragged anywhere, and is sized in meters. */
+    private fun setUpAppWindow() {
+        val pkg = hostedApp ?: return
+        AppTypingService.hostedPackage = pkg
+        AppTypingService.keySink = { event -> if (keysToApp) false else sendKeyToPc(event) }
+        AppTypingService.onAppTouched = { main.post { setKeysToApp(true) } }
+        keysToApp = false
+        val window = session.scene.mainPanelEntity
+        setAppSize(settings.appWidth, settings.appHeight)
+        window.addComponent(MovableComponent.createCustomMovable(session, false, mainExecutor,
+            object : EntityMoveListener {
+                override fun onMoveUpdate(e: Entity, ray: Ray, pose: Pose, scale: Float) {
+                    // Proposed pose is in activity space; keep it relative to the rig, upright
+                    val local = currentRigPose().inverse.compose(pose)
+                    settings.appPose = Pose(local.translation, yawQuat(yawOf(local)))
+                    applyRig()
+                }
+            }))
+        status("${appLabel(pkg)} is the third window")
+    }
+
+    private fun setAppSize(width: Float, height: Float) {
+        if (!isHosted) return
+        val w = width.coerceIn(0.25f, 2.5f)
+        val h = height.coerceIn(0.25f, 2f)
+        settings.appWidth = w
+        settings.appHeight = h
+        val window = session.scene.mainPanelEntity
+        window.sizeInPixels = IntSize2d((w * APP_PX_PER_METER).toInt(), (h * APP_PX_PER_METER).toInt())
+        window.size = FloatSize2d(w, h)
+        applyRig()
+    }
+
+    /** Left of the left screen, turned a bit further toward you, unless the user moved it. */
+    private fun appLocalPose(): Pose {
+        settings.appPose?.let { return it }
+        val w = settings.panelWidth
+        val a = Math.toRadians(settings.curveDegrees.toDouble()).toFloat()
+        val b = a + Math.toRadians(15.0).toFloat()
+        val outerX = -0.01f - w * cos(a)
+        val outerZ = -settings.distance + w * sin(a)
+        val half = settings.appWidth / 2 + 0.05f
+        return Pose(Vector3(outerX - half * cos(b), screenCenterY(), outerZ + half * sin(b)), yawQuat(b))
+    }
+
+    private fun setKeysToApp(toApp: Boolean) {
+        keysToApp = toApp
+        if (!::keysChip.isInitialized) return
+        keysChip.text = if (toApp) "Keys → ${appLabel(hostedApp ?: "")}" else "Keys → PC"
+        keysChip.background = XrUi.pressable(if (toApp) XrUi.ACCENT else XrUi.CHIP, 999f)
     }
 
     // ---- Control bar and options menu (the activity's own main panel) ----
@@ -236,6 +399,11 @@ class XrStreamActivity : ComponentActivity() {
             addView(pointerChip)
             addView(XrUi.spacer(context))
             addView(rightClickChip)
+            if (isHosted) {
+                keysChip = XrUi.chip(context, "Keys → PC") { setKeysToApp(!keysToApp) }
+                addView(XrUi.spacer(context))
+                addView(keysChip)
+            }
             addView(statusView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(XrUi.chip(context, "✕", color = XrUi.CHIP) { exit() })
         }
@@ -249,8 +417,7 @@ class XrStreamActivity : ComponentActivity() {
         if (open) rebuildMenu()
         menuHolder.visibility = if (open) View.VISIBLE else View.GONE
         if (sceneReady) {
-            session.scene.mainPanelEntity.sizeInPixels =
-                IntSize2d(BAR_WIDTH, BAR_HEIGHT + if (open) MENU_HEIGHT else 0)
+            barPanel.sizeInPixels = IntSize2d(BAR_WIDTH, BAR_HEIGHT + if (open) MENU_HEIGHT else 0)
             applyRig()
         }
     }
@@ -315,6 +482,37 @@ class XrStreamActivity : ComponentActivity() {
                 "Alt+F4" to { combo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4) },
             ))
 
+            section("Third window")
+            val third = settings.thirdApp
+            action(if (third != null) appLabel(third) else "None",
+                hint = if (isHosted) "Drag its window to move it" else if (third != null) "Opens next to your screens" else "An Android app next to your screens (needs Shizuku)",
+                button = if (appPickerOpen) "Cancel" else "Choose…") { appPickerOpen = !appPickerOpen; rebuildMenu() }
+            if (appPickerOpen) {
+                buttons(launcherApps().map { (pkg, label) ->
+                    label to {
+                        appPickerOpen = false
+                        settings.thirdApp = pkg
+                        settings.appPose = null
+                        rebuildMenu()
+                        openThirdWindow(pkg)
+                    }
+                } + listOf("None" to { appPickerOpen = false; closeThirdWindow() }))
+            }
+            if (isHosted) {
+                buttons(listOf(
+                    "Phone" to { setAppSize(0.42f, 0.80f) },
+                    "Tablet" to { setAppSize(0.90f, 0.66f) },
+                    "Wide" to { setAppSize(1.10f, 0.62f) },
+                ))
+                stepper("Window size", "%.2f × %.2f m".format(settings.appWidth, settings.appHeight)) {
+                    val f = if (it > 0) 1.15f else 1 / 1.15f
+                    setAppSize(settings.appWidth * f, settings.appHeight * f); rebuildMenu()
+                }
+                choice("Keys go to", listOf("PC", appLabel(hostedApp ?: "")), if (keysToApp) 1 else 0,
+                    hint = "Switches by itself when you tap a screen or the app") { setKeysToApp(it == 1); rebuildMenu() }
+                buttons(listOf("Reset position" to { settings.appPose = null; applyRig() }), perRow = 1)
+            }
+
             section("Stream")
             choice("Audio", listOf("On", "Off"), if (settings.audio) 0 else 1,
                 hint = "Plays the PC's sound on the puck") {
@@ -324,7 +522,10 @@ class XrStreamActivity : ComponentActivity() {
             }
             action("Displays & quality",
                 "${settings.leftOutput} + ${settings.rightOutput}, ${settings.width}×${settings.height} " +
-                    "@ ${settings.fps} fps, ${settings.bitrateKbps / 1000} Mbps", "Edit…") { showDisplaySettings() }
+                    "@ ${settings.fps} fps, ${settings.bitrateKbps / 1000} Mbps" +
+                    if (isHosted) " (edit without the third window)" else "", "Edit…") {
+                if (isHosted) status("Settings dialogs can't show over the third window yet") else showDisplaySettings()
+            }
             buttons(listOf(
                 "Reconnect" to { panels.forEach { p -> p.restartNow() } },
                 "Switch PC" to {
@@ -422,6 +623,7 @@ class XrStreamActivity : ComponentActivity() {
 
     private fun resetLayout() {
         settings.resetLayout()
+        settings.appPose = null
         userOffset = Pose()
         layoutChanged()
         recenter()
@@ -592,11 +794,11 @@ class XrStreamActivity : ComponentActivity() {
         val rigPose = currentRigPose()
         rig.setPose(rigPose)
         // The bar sits under the screens; with the menu open the panel grows upward from it
-        val main = session.scene.mainPanelEntity
         val barBottom = screenCenterY() - screenHeight() / 2 - 0.22f
-        val height = main.size.height
+        val height = barPanel.size.height
         val z = -settings.distance + if (menuOpen) 0.45f else 0.25f
-        main.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height / 2, z))))
+        barPanel.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height / 2, z))))
+        if (isHosted) session.scene.mainPanelEntity.setPose(rigPose.compose(appLocalPose()))
     }
 
     private fun screenCenterY() = 0.05f + settings.heightOffset
@@ -664,11 +866,16 @@ class XrStreamActivity : ComponentActivity() {
             }
             return true
         }
+        return sendKeyToPc(event)
+    }
+
+    /** Sends a key to the PC; Ctrl+Alt+R and Ctrl+Alt+M are ours. Safe from any thread. */
+    private fun sendKeyToPc(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
-        if (down && event.isCtrlPressed && event.isAltPressed) {
+        if (event.isCtrlPressed && event.isAltPressed) {
             when (event.keyCode) {
-                KeyEvent.KEYCODE_R -> { recenter(); return true }
-                KeyEvent.KEYCODE_M -> { toggleMenu(); return true }
+                KeyEvent.KEYCODE_R -> { if (down) main.post { recenter() }; return true }
+                KeyEvent.KEYCODE_M -> { if (down) main.post { toggleMenu() }; return true }
             }
         }
         if (event.action == KeyEvent.ACTION_MULTIPLE) {
@@ -793,7 +1000,8 @@ class XrStreamActivity : ComponentActivity() {
 
         fun release() {
             main.removeCallbacks(retry)
-            call { stop() }
+            // No stop(): a new instance taking over may already be streaming through this
+            // service; once nobody is bound the service ends its stream
             runCatching { unbindService(connection) }
             service = null
         }
@@ -910,6 +1118,7 @@ class XrStreamActivity : ComponentActivity() {
                 InputEvent.Action.HOVER_MOVE, InputEvent.Action.HOVER_ENTER ->
                     if (gesture == Gesture.IDLE && mode != POINTER_TRACKPAD) call { mousePosition(x, y, w, h) }
                 InputEvent.Action.DOWN -> {
+                    if (keysToApp) setKeysToApp(false)
                     gesture = Gesture.PENDING
                     downAt = SystemClock.elapsedRealtime()
                     downX = x; downY = y; lastX = x; lastY = y
@@ -1019,6 +1228,9 @@ class XrStreamActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_NO_AUTOCONNECT = "com.limelight.xr.NO_AUTOCONNECT"
+        const val EXTRA_HOSTED_APP = "hosted_app"
+        const val EXTRA_NO_THIRD_WINDOW = "com.limelight.xr.NO_THIRD_WINDOW"
+        private const val APP_PX_PER_METER = 1600f
         private const val TAG = "MoonlightXR"
         private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
         private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
@@ -1174,6 +1386,33 @@ class XrSettings(context: Context) {
     var heightOffset: Float
         get() = p.getFloat("heightOffset", 0f)
         set(v) = p.edit().putFloat("heightOffset", v).apply()
+
+    var thirdApp: String?
+        get() = p.getString("thirdApp", null)
+        set(v) = p.edit().putString("thirdApp", v).apply()
+    var appWidth: Float
+        get() = p.getFloat("appWidth", 0.9f)
+        set(v) = p.edit().putFloat("appWidth", v).apply()
+    var appHeight: Float
+        get() = p.getFloat("appHeight", 0.66f)
+        set(v) = p.edit().putFloat("appHeight", v).apply()
+    /** Where the user dragged the third window, relative to the rig; null for the default spot. */
+    var appPose: Pose?
+        get() = if (!p.contains("appX")) null else Pose(
+            Vector3(p.getFloat("appX", 0f), p.getFloat("appY", 0f), p.getFloat("appZ", 0f)),
+            Quaternion(0f, sin(p.getFloat("appYaw", 0f) / 2), 0f, cos(p.getFloat("appYaw", 0f) / 2)),
+        )
+        set(v) {
+            val e = p.edit()
+            if (v == null) {
+                e.remove("appX").remove("appY").remove("appZ").remove("appYaw")
+            } else {
+                val f = Pose(Vector3(), v.rotation).transformPoint(Vector3(0f, 0f, -1f))
+                e.putFloat("appX", v.translation.x).putFloat("appY", v.translation.y)
+                    .putFloat("appZ", v.translation.z).putFloat("appYaw", atan2(-f.x, -f.z))
+            }
+            e.apply()
+        }
 
     fun resetLayout() {
         p.edit().remove("distance").remove("panelWidth").remove("curveDegrees").remove("heightOffset")

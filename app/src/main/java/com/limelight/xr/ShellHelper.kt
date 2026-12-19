@@ -1,0 +1,171 @@
+package com.limelight.xr
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.IBinder
+import android.util.Log
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import rikka.shizuku.Shizuku
+import kotlin.system.exitProcess
+
+/**
+ * Shizuku user service: runs as the shell user (uid 2000), which may start activities into
+ * another app's task. That's how MoonlightXR's scene ends up on top of the third-window app,
+ * making the app's window the Full Space main panel.
+ */
+class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShellHelper.Stub() {
+
+    init {
+        HiddenApiBypass.addHiddenApiExemptions("")
+    }
+
+    override fun destroy() = exitProcess(0)
+
+    override fun hostIn(pkg: String, hostComponent: String): String = try {
+        val deadline = System.currentTimeMillis() + 20_000
+        var task: TaskSnapshot? = null
+        var stableKey = ""
+        var stableSince = 0L
+        while (System.currentTimeMillis() < deadline) {
+            val t = tasks(50).firstOrNull { it.top?.packageName == pkg }
+            val key = t?.let { "${it.id}/${it.top?.className}" }.orEmpty()
+            if (key.isNotEmpty() && key == stableKey) {
+                if (System.currentTimeMillis() - stableSince > 2_500) { task = t; break }
+            } else {
+                stableKey = key
+                stableSince = System.currentTimeMillis()
+            }
+            Thread.sleep(250)
+        }
+        val t = task ?: throw IllegalStateException("$pkg didn't settle into a task")
+        val out = am("start", "--task", t.id.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
+        "ok: task ${t.id} over ${t.top?.shortClassName}; $out"
+    } catch (t: Throwable) {
+        Log.e(TAG, "hostIn failed", t)
+        "failed: ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    override fun rehost(taskId: Int, hostComponent: String): String = try {
+        val top = tasks(1).firstOrNull()
+        val host = ComponentName.unflattenFromString(hostComponent)
+        when {
+            top?.id != taskId -> "skipped: task ${top?.id} is in front"
+            top.top == host -> "skipped: already on top"
+            else -> {
+                // FLAG_ACTIVITY_REORDER_TO_FRONT: move the existing instance up, don't add one
+                "rehosted over ${top.top?.shortClassName}: " +
+                    am("start", "--task", taskId.toString(), "-f", "0x00020000", "-n", hostComponent)
+            }
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "rehost failed", t)
+        "rehost failed: ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    override fun enableAccessibility(component: String): String = try {
+        val current = shell("settings", "get", "secure", "enabled_accessibility_services").trim()
+        val list = current.takeUnless { it == "null" || it.isEmpty() }?.split(':').orEmpty()
+        if (component in list) {
+            "already enabled"
+        } else {
+            shell("settings", "put", "secure", "enabled_accessibility_services", (list + component).joinToString(":"))
+            shell("settings", "put", "secure", "accessibility_enabled", "1")
+            "enabled"
+        }
+    } catch (t: Throwable) {
+        "failed: ${t.message}"
+    }
+
+    private class TaskSnapshot(val id: Int, val top: ComponentName?)
+
+    private fun tasks(max: Int): List<TaskSnapshot> {
+        val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
+        val getTasks = atm.javaClass.methods.first { it.name == "getTasks" && it.parameterTypes.size == 4 }
+        val info = Class.forName("android.app.TaskInfo")
+        return (getTasks.invoke(atm, max, false, false, -1) as List<*>).map {
+            TaskSnapshot(info.getField("taskId").getInt(it), info.getField("topActivity").get(it) as ComponentName?)
+        }
+    }
+
+    private fun am(vararg args: String) = shell("am", *args)
+
+    private fun shell(vararg args: String): String {
+        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        proc.waitFor()
+        return out
+    }
+
+    companion object {
+        private const val TAG = "MoonlightXR"
+    }
+}
+
+/** App side of [ShellHelperService]: binds through Shizuku, asking for its permission once. */
+class ShellHelper(private val context: Context, private val log: (String) -> Unit) {
+
+    private var service: IShellHelper? = null
+    private val pending = mutableListOf<(IShellHelper) -> Unit>()
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            val s = IShellHelper.Stub.asInterface(binder)
+            service = s
+            val actions = pending.toList()
+            pending.clear()
+            actions.forEach { runInBackground(s, it) }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            service = null
+        }
+    }
+
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { _, result ->
+        if (result == PackageManager.PERMISSION_GRANTED) bind() else log("Shizuku permission denied")
+    }
+
+    /** Runs [action] on a background thread once the helper is bound. False if Shizuku isn't running. */
+    fun withService(action: (IShellHelper) -> Unit): Boolean {
+        if (!available()) return false
+        service?.let { runInBackground(it, action); return true }
+        pending += action
+        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            bind()
+        } else {
+            log("Approve MoonlightXR in the Shizuku prompt")
+            Shizuku.addRequestPermissionResultListener(permissionListener)
+            Shizuku.requestPermission(REQUEST_CODE)
+        }
+        return true
+    }
+
+    fun release() {
+        Shizuku.removeRequestPermissionResultListener(permissionListener)
+        runCatching { Shizuku.unbindUserService(args(), connection, false) }
+    }
+
+    private fun runInBackground(s: IShellHelper, action: (IShellHelper) -> Unit) {
+        Thread { runCatching { action(s) }.onFailure { log("Shizuku helper: ${it.message}") } }.start()
+    }
+
+    private fun bind() = Shizuku.bindUserService(args(), connection)
+
+    private fun args(): Shizuku.UserServiceArgs {
+        val updated = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        return Shizuku.UserServiceArgs(ComponentName(context.packageName, ShellHelperService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("shell")
+            .debuggable(com.limelight.BuildConfig.DEBUG)
+            // A new install replaces a helper still running from the old one
+            .version((updated / 1000 % Int.MAX_VALUE).toInt())
+    }
+
+    companion object {
+        private const val REQUEST_CODE = 47
+
+        fun available() = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    }
+}
