@@ -267,7 +267,15 @@ class XrStreamActivity : ComponentActivity() {
                 hint = if (headTracking) "Walking keeps the screens with you" else "Needs head tracking") {
                 setWalking(it == 0)
             }
-            stepper("Distance", "%.1f m".format(settings.distance)) {
+            stepper("Turn to follow at", "${settings.turnAngleDegrees}°",
+                hint = "Walking: how far you look away before the screens turn with you") {
+                settings.turnAngleDegrees = (settings.turnAngleDegrees + it * 5).coerceIn(10, 120); rebuildMenu()
+            }
+            stepper("Turn after", "%.1f s".format(settings.turnDelayMs / 1000f),
+                hint = "Walking: how long you look away first") {
+                settings.turnDelayMs = (settings.turnDelayMs + it * 250).coerceIn(0, 5000); rebuildMenu()
+            }
+                        stepper("Distance", "%.1f m".format(settings.distance)) {
                 settings.distance = (settings.distance + it * 0.1f).coerceIn(0.6f, 3.5f); layoutChanged()
             }
             stepper("Screen size", "%.1f m wide".format(settings.panelWidth)) {
@@ -1168,9 +1176,16 @@ class XrSettings(context: Context) {
         set(v) = p.edit().putFloat("heightOffset", v).apply()
 
     fun resetLayout() {
-        p.edit().remove("distance").remove("panelWidth").remove("curveDegrees").remove("heightOffset").apply()
+        p.edit().remove("distance").remove("panelWidth").remove("curveDegrees").remove("heightOffset")
+            .remove("turnDegrees").remove("turnDelayMs").apply()
     }
 
-    val turnDegrees get() = Math.toRadians(p.getInt("turnDegrees", 35).toDouble()).toFloat()
-    val turnDelayMs get() = p.getInt("turnDelayMs", 1500).toLong()
+    /** Walking: how far the head turns from the screens' heading before they turn to follow. */
+    var turnAngleDegrees: Int
+        get() = p.getInt("turnDegrees", 35)
+        set(v) = p.edit().putInt("turnDegrees", v).apply()
+    var turnDelayMs: Long
+        get() = p.getInt("turnDelayMs", 1500).toLong()
+        set(v) = p.edit().putInt("turnDelayMs", v.toInt()).apply()
+    val turnDegrees get() = Math.toRadians(turnAngleDegrees.toDouble()).toFloat()
 }
