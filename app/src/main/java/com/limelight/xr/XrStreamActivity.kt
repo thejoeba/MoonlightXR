@@ -124,7 +124,7 @@ class XrStreamActivity : ComponentActivity() {
         try {
             session.scene.requestFullSpaceMode()
             session.scene.mainPanelEntity.sizeInPixels = IntSize2d(1500, 150)
-            rig = Entity.create(session, "rig", Pose())
+            rig = Entity.create(session, "rig", Pose(), session.scene.activitySpace)
             Log.i(TAG, "scene ready")
             panels += StreamPanel("Left", LeftStreamService::class.java, -1, audio = true)
             panels += StreamPanel("Right", RightStreamService::class.java, 1, audio = false)
