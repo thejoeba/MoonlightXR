@@ -1120,6 +1120,9 @@ open class XrStreamActivity : ComponentActivity() {
             val hit = event.hitInfoList.firstOrNull { it.inputEntity == entity }
             if (hit == null) {
                 if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) endPress()
+                // A drag that leaves this screen carries on across the other one: both sessions
+                // drive the PC's one mouse, so the button stays held
+                else if (gesture == Gesture.DRAG && event.action == InputEvent.Action.MOVE) dragOnto(event)
                 return
             }
             val (x, y) = toPixels(hit.hitPosition ?: return)
@@ -1192,6 +1195,34 @@ open class XrStreamActivity : ComponentActivity() {
                 InputEvent.Action.CANCEL -> endPress()
                 else -> Unit
             }
+        }
+
+        private fun dragOnto(event: InputEvent) {
+            for (other in panels) {
+                if (other === this) continue
+                val (x, y) = other.rayToPixels(event.origin, event.direction) ?: continue
+                other.call { mousePosition(x, y, settings.width, settings.height) }
+                lastHoverPanel = other
+                return
+            }
+        }
+
+        /** Where a ray (activity space) crosses this screen, in host pixels; null if it misses. */
+        fun rayToPixels(origin: Vector3, direction: Vector3): Pair<Int, Int>? {
+            val pose = entity.getPose(Space.ACTIVITY)
+            val scale = entity.getScale(Space.ACTIVITY)
+            val inverse = pose.inverse
+            val o = inverse.transformPoint(origin)
+            val d = Pose(Vector3(), inverse.rotation).transformPoint(direction)
+            if (abs(d.z) < 1e-5f) return null
+            val t = -o.z / d.z
+            if (t <= 0f) return null
+            val u = ((o.x + d.x * t) / scale / QUAD_WIDTH + 0.5f)
+            val v = (0.5f - (o.y + d.y * t) / scale / QUAD_HEIGHT)
+            // A little slack past the edges so the gap between the screens doesn't drop the drag
+            if (u < -0.05f || u > 1.05f || v < -0.05f || v > 1.05f) return null
+            return (u.coerceIn(0f, 1f) * (settings.width - 1)).toInt() to
+                (v.coerceIn(0f, 1f) * (settings.height - 1)).toInt()
         }
 
         /** A notch (120) per 3% of the screen height. Natural: content follows the hand, like a touchscreen. */
