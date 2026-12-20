@@ -9,6 +9,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -26,10 +27,12 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -201,7 +204,9 @@ open class XrStreamActivity : ComponentActivity() {
                     java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, target.port), 1_500) }
                 }.isSuccess
             }
+            val displays = found?.let { fetchDisplays(it) }
             main.post {
+                if (displays != null) applyHostDisplays(displays)
                 checkingHost = false
                 hostCheckedAt = SystemClock.elapsedRealtime()
                 if (found != null && found != target.host) {
@@ -215,14 +220,71 @@ open class XrStreamActivity : ComponentActivity() {
             }
         }, "check-host").start()
     }
+    /**
+     * Asks the PC which displays it can stream, over the paired HTTPS connection. Null when it
+     * can't be asked (no answer); an empty list when its Sunshine doesn't list them.
+     */
+    private fun fetchDisplays(host: String): List<String>? = runCatching {
+        val cert = target.serverCert?.let {
+            java.security.cert.CertificateFactory.getInstance("X.509")
+                .generateCertificate(java.io.ByteArrayInputStream(it)) as java.security.cert.X509Certificate
+        } ?: return null
+        val http = com.limelight.nvstream.http.NvHTTP(
+            com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, target.port), target.httpsPort,
+            target.uniqueId, cert, com.limelight.binding.PlatformBinding.getCryptoProvider(this))
+        val info = http.getServerInfo(true)
+        val parser = android.util.Xml.newPullParser().apply { setInput(java.io.StringReader(info)) }
+        val names = mutableListOf<String>()
+        var event = parser.eventType
+        while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+            if (event == org.xmlpull.v1.XmlPullParser.START_TAG && parser.name == "Display") {
+                parser.nextText().trim().takeIf { it.isNotEmpty() }?.let { names += it }
+            }
+            event = parser.next()
+        }
+        Log.i(TAG, "PC displays: ${if (names.isEmpty()) "not listed (stock Sunshine)" else names.joinToString()}")
+        names
+    }.onFailure { Log.w(TAG, "couldn't ask the PC for its displays", it) }.getOrNull()
+
+    /** Picks the displays to stream from what the PC lists, and one screen or two. */
+    private fun applyHostDisplays(displays: List<String>) {
+        val before = Triple(settings.hostDisplays, settings.leftOutput, settings.rightOutput)
+        settings.hostDisplays = displays
+        when {
+            displays.size >= 2 -> {
+                if (settings.leftOutput !in displays) settings.leftOutput = displays[0]
+                if (settings.rightOutput !in displays || settings.rightOutput == settings.leftOutput) {
+                    settings.rightOutput = displays.first { it != settings.leftOutput }
+                }
+            }
+            displays.size == 1 -> settings.leftOutput = displays[0]
+        }
+        if (before == Triple(settings.hostDisplays, settings.leftOutput, settings.rightOutput)) return
+        if (::screensChip.isInitialized) {
+            screensChip.visibility = if (twoScreensAvailable()) View.VISIBLE else View.GONE
+            screensChipSpacer?.visibility = screensChip.visibility
+            screensChip.text = screensLabel()
+        }
+        // Streams already going on a display that's no longer picked start again on the new one
+        if (before.second != settings.leftOutput) panels.firstOrNull()?.takeIf { it.startedOnce }?.restartNow()
+        if (before.third != settings.rightOutput) panels.lastOrNull()?.takeIf { it.startedOnce }?.restartNow()
+        applyScreens()
+        if (menuOpen) rebuildMenu()
+    }
+
     private lateinit var settings: XrSettings
     private val panels = mutableListOf<StreamPanel>()
+
+    /** Two screens need a Sunshine that captures a display per session and lists them. */
+    private fun twoScreensAvailable() = (settings.hostDisplays?.size ?: 0) >= 2
 
     // Control bar and menu, both in the activity's own main panel
     private lateinit var statusView: TextView
     private lateinit var pointerChip: TextView
     private lateinit var puckChip: TextView
     private lateinit var screensChip: TextView
+    private var screensChipSpacer: View? = null
+    private var puckChipSpacer: View? = null
     private lateinit var keyboardChip: TextView
     private lateinit var menuChip: TextView
     private lateinit var menuHolder: FrameLayout
@@ -347,6 +409,8 @@ open class XrStreamActivity : ComponentActivity() {
         panels.forEach { it.bind() }
         applyScreens()
         watchTouchpad()
+        rikka.shizuku.Shizuku.addBinderReceivedListener(shizukuUp)
+        rikka.shizuku.Shizuku.addBinderDeadListener(shizukuDown)
 
         val missing = listOf(HEAD_TRACKING, HAND_TRACKING)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -417,6 +481,8 @@ open class XrStreamActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        rikka.shizuku.Shizuku.removeBinderReceivedListener(shizukuUp)
+        rikka.shizuku.Shizuku.removeBinderDeadListener(shizukuDown)
         if (isHosted) {
             if (AppTypingService.hostedPackage == hostedApp) AppTypingService.hostedPackage = null
             AppTypingService.keySink = null
@@ -570,10 +636,11 @@ open class XrStreamActivity : ComponentActivity() {
     private fun appLocalPose(): Pose {
         settings.appPose?.let { return it }
         val w = settings.panelWidth
-        val a = Math.toRadians(settings.curveDegrees.toDouble()).toFloat()
+        val single = panels.count { !it.off } == 1
+        val a = if (single) 0f else Math.toRadians(settings.curveDegrees.toDouble()).toFloat()
         val b = a + Math.toRadians(15.0).toFloat()
-        val outerX = -0.01f - w * cos(a)
-        val outerZ = -settings.distance + w * sin(a)
+        val outerX = if (single) -w / 2 - 0.01f else -0.01f - w * cos(a)
+        val outerZ = -settings.distance + if (single) 0f else w * sin(a)
         val half = settings.appWidth / 2 + 0.05f
         return Pose(Vector3(outerX - half * cos(b), screenCenterY(), outerZ + half * sin(b)), yawQuat(b))
     }
@@ -653,9 +720,17 @@ open class XrStreamActivity : ComponentActivity() {
             addView(pointerChip)
             addView(XrUi.spacer(context))
             addView(puckChip)
-            addView(XrUi.spacer(context))
+            puckChipSpacer = XrUi.spacer(context).also { addView(it) }
             addView(screensChip)
-            addView(XrUi.spacer(context))
+            screensChipSpacer = XrUi.spacer(context).also { addView(it) }
+            if (!twoScreensAvailable()) {
+                screensChip.visibility = View.GONE
+                screensChipSpacer?.visibility = View.GONE
+            }
+            if (!ShellHelper.available()) {
+                puckChip.visibility = View.GONE
+                puckChipSpacer?.visibility = View.GONE
+            }
             gesturesChip = XrUi.chip(context, "✋  Gestures") { toggleGestures() }
             addView(gesturesChip)
             if (isHosted) {
@@ -767,15 +842,48 @@ open class XrStreamActivity : ComponentActivity() {
         }
     }
 
+    /** Without Shizuku: what's missing, and a way to start it. */
+    private fun shizukuRequired(menu: MenuColumn) = with(menu) {
+        section("Shizuku required")
+        note(
+            "Start Shizuku to turn these on:" +
+                "\n• Third window: an Android app next to your screens" +
+                "\n• Typing into that app" +
+                "\n• Puck touchpad: two-finger scroll and right-click, pushing the screens back" +
+                "\n• Puck: PC, the touchpad as the PC's mouse"
+        )
+        buttons(listOf("Open Shizuku" to { openShizuku() }), perRow = 1)
+    }
+
+    private fun openShizuku() {
+        val app = packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+        val intent = app ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+        runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            .onFailure { status("Install Shizuku from shizuku.rikka.app") }
+    }
+
+    /** Shizuku started or stopped: show or hide what needs it. */
+    private fun onShizukuChanged() {
+        if (isDestroyed || !::puckChip.isInitialized) return
+        val available = ShellHelper.available()
+        Log.i(TAG, "shizuku ${if (available) "running" else "stopped"}")
+        puckChip.visibility = if (available) View.VISIBLE else View.GONE
+        puckChipSpacer?.visibility = puckChip.visibility
+        if (available && sceneReady) watchTouchpad()
+        if (menuOpen) rebuildMenu()
+    }
+
+    private val shizukuUp = rikka.shizuku.Shizuku.OnBinderReceivedListener { main.post { onShizukuChanged() } }
+    private val shizukuDown = rikka.shizuku.Shizuku.OnBinderDeadListener { main.post { onShizukuChanged() } }
+
     private fun rebuildMenu() {
         val left = MenuColumn(this).apply {
             section("View")
             buttons(listOf(
                 "⟲  Recenter" to { recenter("menu Recenter") },
                 "Reset layout" to { resetLayout() },
-                "Swap displays" to { swapDisplays() },
                 "Realign pointer" to { resetSpace() },
-            ), perRow = 2)
+            ) + if (twoScreensAvailable()) listOf("Swap displays" to { swapDisplays() }) else emptyList(), perRow = 2)
             choice("Follow", listOf("Walking", "Fixed"), if (walking) 0 else 1,
                 hint = if (headTracking) "Walking keeps the screens with you" else "Needs head tracking") {
                 setWalking(it == 0)
@@ -828,6 +936,7 @@ open class XrStreamActivity : ComponentActivity() {
                 "Alt+F4" to { combo(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4) },
             ))
 
+            if (!isHosted && !ShellHelper.available()) shizukuRequired(this) else {
             section("Third window")
             val third = settings.thirdApp
             action(if (third != null) appLabel(third) else "None",
@@ -858,6 +967,7 @@ open class XrStreamActivity : ComponentActivity() {
                     hint = "Switches by itself when you tap a screen or the app") { setKeysToApp(it == 1); rebuildMenu() }
                 buttons(listOf("Reset position" to { settings.appPose = null; applyRig() }), perRow = 1)
             }
+            }
 
             section("Stream")
             choice("Audio", listOf("On", "Off"), if (settings.audio) 0 else 1,
@@ -867,7 +977,8 @@ open class XrStreamActivity : ComponentActivity() {
                 rebuildMenu()
             }
             action("Displays & quality",
-                "${settings.leftOutput} + ${settings.rightOutput}, ${settings.width}×${settings.height} " +
+                (if (twoScreensAvailable()) "${settings.leftOutput} + ${settings.rightOutput}" else "One screen") +
+                    ", ${settings.width}×${settings.height} " +
                     "@ ${settings.fps} fps, ${currentBitrateKbps() / 1000} Mbps" +
                     (if (isAway()) " (away: adapts to the network)" else "") +
                     if (isHosted) " (edit without the third window)" else "", "Edit…") {
@@ -1060,8 +1171,23 @@ open class XrStreamActivity : ComponentActivity() {
             setText(value)
             if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
         }
-        val left = field("Left display (e.g. DP-1)", settings.leftOutput)
-        val right = field("Right display (e.g. DP-2)", settings.rightOutput)
+        val displays = settings.hostDisplays.orEmpty()
+        fun picker(label: String, value: String) = Spinner(this).apply {
+            adapter = ArrayAdapter(this@XrStreamActivity, android.R.layout.simple_spinner_dropdown_item,
+                displays.map { "$label: $it" })
+            setSelection(displays.indexOf(value).coerceAtLeast(0))
+        }
+        val left = picker("Left", settings.leftOutput).takeIf { twoScreensAvailable() }
+        val right = picker("Right", settings.rightOutput).takeIf { twoScreensAvailable() }
+        val note = TextView(this).apply {
+            text = when {
+                twoScreensAvailable() -> "Displays your PC streams"
+                displays.size == 1 -> "Your PC streams one display: ${displays[0]}"
+                settings.hostDisplays == null -> "Not checked with your PC yet: one screen"
+                else -> "This PC's Sunshine streams one display. Two screens need the MoonlightXR build of Sunshine."
+            }
+            setPadding(0, 0, 0, 12)
+        }
         val width = field("Width", settings.width.toString(), true)
         val height = field("Height", settings.height.toString(), true)
         val fps = field("FPS", settings.fps.toString(), true)
@@ -1069,14 +1195,16 @@ open class XrStreamActivity : ComponentActivity() {
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 24, 48, 0)
-            listOf(left, right, width, height, fps, mbps).forEach { addView(it) }
+            listOfNotNull(note, left, right, width, height, fps, mbps).forEach { addView(it) }
         }
         AlertDialog.Builder(this)
             .setTitle("Displays & quality")
             .setView(form)
             .setPositiveButton("Save and reconnect") { _, _ ->
-                settings.leftOutput = left.text.toString().trim()
-                settings.rightOutput = right.text.toString().trim()
+                if (left != null && right != null) {
+                    settings.leftOutput = displays[left.selectedItemPosition]
+                    settings.rightOutput = displays[right.selectedItemPosition]
+                }
                 settings.width = width.text.toString().toIntOrNull() ?: settings.width
                 settings.height = height.text.toString().toIntOrNull() ?: settings.height
                 settings.fps = fps.text.toString().toIntOrNull() ?: settings.fps
@@ -1468,7 +1596,14 @@ open class XrStreamActivity : ComponentActivity() {
         val angle = Math.toRadians(settings.curveDegrees.toDouble()).toFloat()
         val d = settings.distance
         val y = screenCenterY()
+        val single = panels.count { !it.off } == 1
         panels.forEach { p ->
+            if (single) {
+                // One screen: straight ahead
+                p.entity.setPose(Pose(Vector3(0f, y, -d), Quaternion.Identity))
+                p.entity.setScale(w / QUAD_WIDTH)
+                return@forEach
+            }
             val side = if (p.isLeft) -1 else 1
             // The inner edges meet at z = -d; each screen turns toward the viewer about its inner edge
             val x = side * (0.01f + w / 2 * cos(angle))
@@ -1650,6 +1785,32 @@ open class XrStreamActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Where a pointer ray really starts. The system can report pointer rays in a frame shifted
+     * from the one the screens and tracking use (a hand's ray half a meter above the hand), while
+     * it draws its dot from the real one: a hand's ray starts at its palm and the puck's at your
+     * head, so a start far from those is moved back, keeping the ray's direction.
+     */
+    private fun pointerOrigin(event: InputEvent): Vector3 {
+        val real = when (event.source) {
+            InputEvent.Source.MOUSE -> headPose()?.translation
+            InputEvent.Source.HANDS -> palmPosition(runCatching {
+                if (event.pointerType == InputEvent.Pointer.LEFT) Hand.left(session) else Hand.right(session)
+            }.getOrNull())
+            else -> null
+        } ?: return event.origin
+        val gap = (event.origin - real).length
+        if (gap < POINTER_ORIGIN_SLACK) return event.origin
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastOriginFixLog > 10_000) {
+            lastOriginFixLog = now
+            Log.i(TAG, "pointer ray (${event.source}) starts ${"%.2f".format(gap)} m off; using the tracked position")
+        }
+        return real
+    }
+
+    private var lastOriginFixLog = 0L
+
     /** The first screen that's on: it finds the PC, launches the session and plays the sound. */
     private fun primaryPanel() = panels.firstOrNull { !it.off }
 
@@ -1667,11 +1828,15 @@ open class XrStreamActivity : ComponentActivity() {
         status(screensLabel().substringAfter("  "))
     }
 
+    /** The screens that stream: always just one when the PC can't stream two. */
+    private fun effectiveScreens() = if (twoScreensAvailable()) settings.screens else SCREENS_LEFT
+
     private fun applyScreens() {
         if (panels.size < 2) return
         val before = primaryPanel()
-        panels.first().setOff(settings.screens == SCREENS_RIGHT)
-        panels.last().setOff(settings.screens == SCREENS_LEFT)
+        panels.first().setOff(effectiveScreens() == SCREENS_RIGHT)
+        panels.last().setOff(effectiveScreens() == SCREENS_LEFT)
+        layoutPanels()
         // The sound and the session move to the screen that's now first
         val after = primaryPanel()
         if (after !== before && after != null && after.startedOnce) after.restartNow()
@@ -2104,7 +2269,7 @@ open class XrStreamActivity : ComponentActivity() {
             // screen, with no hit point once the ray leaves it, so follow the ray ourselves, onto
             // the other screen when it gets there
             if (mouseButtonHeld != 0 && event.action == InputEvent.Action.MOVE) {
-                val own = rayToPixels(event.origin, event.direction)
+                val own = rayToPixels(pointerOrigin(event), event.direction)
                 if (own != null) {
                     lastHoverPanel = this
                     call { mousePosition(own.first, own.second, settings.width, settings.height) }
@@ -2123,8 +2288,7 @@ open class XrStreamActivity : ComponentActivity() {
             }
             // Our own crossing of the pointer ray with the screen: the system's hit position can
             // drift off it after the origin moves at startup, mirrored on the two screens
-            val (x, y) = rayToPixels(event.origin, event.direction) ?: toPixels(hitPosition)
-            toPixels(hitPosition).let { (hx, hy) -> checkAlignment(hx, hy, event) }
+            val (x, y) = rayToPixels(pointerOrigin(event), event.direction) ?: toPixels(hitPosition)
             lastHoverPanel = this
             val w = settings.width
             val h = settings.height
@@ -2199,23 +2363,11 @@ open class XrStreamActivity : ComponentActivity() {
             }
         }
 
-        private var lastMisalignLog = 0L
-
-        /** Logs when the hit point and the ray disagree about where the pointer is. */
-        private fun checkAlignment(x: Int, y: Int, event: InputEvent) {
-            val (rx, ry) = rayToPixels(event.origin, event.direction) ?: return
-            if (abs(rx - x) < settings.width / 20 && abs(ry - y) < settings.height / 20) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastMisalignLog < 1000) return
-            lastMisalignLog = now
-            Log.w(TAG, "$name: pointer misaligned: hit ($x, $y) ray ($rx, $ry) source ${event.source}")
-            noteDrift("$name hit and ray disagree")
-        }
 
         private fun dragOnto(event: InputEvent) {
             for (other in panels) {
                 if (other === this) continue
-                val (x, y) = other.rayToPixels(event.origin, event.direction) ?: continue
+                val (x, y) = other.rayToPixels(pointerOrigin(event), event.direction) ?: continue
                 other.call { mousePosition(x, y, settings.width, settings.height) }
                 lastHoverPanel = other
                 return
@@ -2339,6 +2491,9 @@ open class XrStreamActivity : ComponentActivity() {
         private const val FOLLOW_STOP = 0.03f
         /** The activity whose listener the shared touchpad reader reports to. */
         private var touchpadOwner: XrStreamActivity? = null
+        const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        /** How far a pointer ray may start from the hand or head before it's taken as shifted. */
+        const val POINTER_ORIGIN_SLACK = 0.15f
         const val SCREENS_BOTH = 0
         const val SCREENS_LEFT = 1
         const val SCREENS_RIGHT = 2
@@ -2451,11 +2606,19 @@ class XrSettings(context: Context) {
     private val p = context.getSharedPreferences("xr_settings", Context.MODE_PRIVATE)
 
     var leftOutput: String
-        get() = p.getString("leftOutput", "DP-1") ?: "DP-1"
+        get() = p.getString("leftOutput", "") ?: ""
         set(v) = p.edit().putString("leftOutput", v).apply()
     var rightOutput: String
-        get() = p.getString("rightOutput", "DP-2") ?: "DP-2"
+        get() = p.getString("rightOutput", "") ?: ""
         set(v) = p.edit().putString("rightOutput", v).apply()
+
+    /**
+     * The displays the PC's Sunshine lists for paired clients, from the last check; empty when it
+     * doesn't list them (stock Sunshine: one screen), null before the first check.
+     */
+    var hostDisplays: List<String>?
+        get() = p.getString("hostDisplays", null)?.let { s -> if (s.isEmpty()) emptyList() else s.split('\n') }
+        set(v) = p.edit().putString("hostDisplays", v?.joinToString("\n")).apply()
     var width: Int
         get() = p.getInt("width", 2560)
         set(v) = p.edit().putInt("width", v).apply()
