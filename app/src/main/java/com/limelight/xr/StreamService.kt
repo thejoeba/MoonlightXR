@@ -179,9 +179,7 @@ abstract class StreamService : Service() {
             main.post { if (conn === connection) stopStream() }
             report { onTerminated(errorCode, "Connection ended ($errorCode)") }
         }
-        override fun connectionStatusUpdate(connectionStatus: Int) {
-            if (connectionStatus == MoonBridge.CONN_STATUS_POOR) report { onMessage("Poor connection") }
-        }
+        override fun connectionStatusUpdate(connectionStatus: Int) = report { onConnectionStatus(connectionStatus) }
         override fun displayMessage(message: String) = report { onMessage(message) }
         override fun displayTransientMessage(message: String) = report { onMessage(message) }
         override fun rumble(controllerNumber: Short, lowFreqMotor: Short, highFreqMotor: Short) = Unit

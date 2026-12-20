@@ -57,6 +57,8 @@ import androidx.xr.scenecore.PanelEntity
 import androidx.xr.scenecore.Space
 import androidx.xr.scenecore.SurfaceEntity
 import androidx.xr.scenecore.scene
+import com.limelight.computers.ComputerDatabaseManager
+import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.Game
 import com.limelight.LimeLog
 import com.limelight.PcView
@@ -118,13 +120,109 @@ open class XrStreamActivity : ComponentActivity() {
         appMovable = if (window.addComponent(movable)) movable else null
     }
     private lateinit var target: HostTarget
+
+    // ---- Bitrate: full at home; away, it starts lower and steps with what the link carries ----
+
+    private var lastPoorAt = 0L
+    private var lastStepDownAt = 0L
+
+    /** Away from home: the PC's address isn't a private one. */
+    private fun isAway() = !isPrivate(target.host)
+
+    private fun isPrivate(h: String) = h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("127.") ||
+        Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.").containsMatchIn(h) || h.startsWith("fd") || h.startsWith("fe80")
+
+    private fun currentBitrateKbps() =
+        if (isAway()) settings.awayBitrateKbps.coerceAtMost(settings.bitrateKbps) else settings.bitrateKbps
+
+    /**
+     * Moves the away bitrate one step down (-1) or up (+1) and reconnects both screens at it.
+     * False if there's no step to take (at home, or already at the end).
+     */
+    private fun stepBitrate(direction: Int, why: String): Boolean {
+        if (!isAway()) return false
+        val now = currentBitrateKbps()
+        val next = if (direction < 0) AWAY_STEPS.firstOrNull { it < now } else
+            AWAY_STEPS.lastOrNull { it > now }?.takeIf { it <= settings.bitrateKbps }
+        next ?: return false
+        settings.awayBitrateKbps = next
+        if (direction < 0) lastStepDownAt = SystemClock.elapsedRealtime()
+        Log.i(TAG, "bitrate ${now / 1000} -> ${next / 1000} Mbps: $why")
+        status("Network: ${next / 1000} Mbps per screen")
+        panels.filter { !it.off }.forEach { it.restartNow() }
+        return true
+    }
+
+    /** Called every frame: steps down on a sustained poor connection, up after a long steady one. */
+    private fun checkBitrate(now: Long) {
+        val panels = panels.filter { !it.off }
+        if (!isAway() || panels.isEmpty()) return
+        if (panels.any { it.poorSince != 0L && now - it.poorSince > 4_000 }) {
+            panels.forEach { it.poorSince = 0 }
+            stepBitrate(-1, "connection poor")
+            return
+        }
+        val steadySince = panels.maxOfOrNull { it.streamingSince } ?: 0L
+        if (panels.all { it.streamingSince != 0L } && now - steadySince > 5 * 60_000 &&
+            now - lastPoorAt > 5 * 60_000 && now - lastStepDownAt > 15 * 60_000
+        ) {
+            stepBitrate(+1, "steady for 5 minutes")
+        }
+    }
+    private var hostCheckedAt = 0L
+    private var checkingHost = false
+
+    /**
+     * Picks the first of the PC's addresses (the last one used, then Moonlight's local, manual and
+     * remote ones) that answers on its HTTP port, so the same setup works at home and away.
+     */
+    private fun checkHost(then: () -> Unit) {
+        checkingHost = true
+        Thread({
+            val candidates = LinkedHashSet<String>().apply {
+                add(target.host)
+                runCatching {
+                    val db = ComputerDatabaseManager(this@XrStreamActivity)
+                    try {
+                        db.getComputerByName(target.pcName)?.let { pc ->
+                            listOfNotNull(pc.localAddress, pc.manualAddress, pc.remoteAddress, pc.ipv6Address)
+                                .forEach { add(it.address) }
+                        }
+                    } finally {
+                        db.close()
+                    }
+                }
+            }
+            // Home addresses first: from inside the house the public one may answer through the
+            // router (NAT loopback) while its video and control traffic don't make it back
+            val ordered = candidates.sortedBy { if (isPrivate(it)) 0 else 1 }
+            val found = ordered.firstOrNull { host ->
+                runCatching {
+                    java.net.Socket().use { it.connect(java.net.InetSocketAddress(host, target.port), 1_500) }
+                }.isSuccess
+            }
+            main.post {
+                checkingHost = false
+                hostCheckedAt = SystemClock.elapsedRealtime()
+                if (found != null && found != target.host) {
+                    Log.i(TAG, "PC answers at $found (not ${target.host})")
+                    target = target.copy(host = found)
+                    target.save(this)
+                } else if (found == null) {
+                    Log.w(TAG, "PC not answering at any of $candidates")
+                }
+                then()
+            }
+        }, "check-host").start()
+    }
     private lateinit var settings: XrSettings
     private val panels = mutableListOf<StreamPanel>()
 
     // Control bar and menu, both in the activity's own main panel
     private lateinit var statusView: TextView
     private lateinit var pointerChip: TextView
-    private lateinit var rightClickChip: TextView
+    private lateinit var puckChip: TextView
+    private lateinit var screensChip: TextView
     private lateinit var keyboardChip: TextView
     private lateinit var menuChip: TextView
     private lateinit var menuHolder: FrameLayout
@@ -141,7 +239,6 @@ open class XrStreamActivity : ComponentActivity() {
     private var basePos = Vector3(0f, 0f, 0f)
     private var followPos = Vector3(0f, 0f, 0f)
     private var following = false
-    private var rigInitializedAt = 0L
     private var followingHeight = false
     private var heightOffSince = 0L
     private var baseYaw = 0f
@@ -164,7 +261,6 @@ open class XrStreamActivity : ComponentActivity() {
     private var bothPinchFired = false
 
     private var headless: HeadlessStreamTest? = null
-    private var rightClickArmed = false
     private var lastHoverPanel: StreamPanel? = null
 
     private val trackingPermissions =
@@ -189,7 +285,13 @@ open class XrStreamActivity : ComponentActivity() {
             // becomes a panel of its own. It stays focusable: we're the focused app, and a key
             // with no focused window to go to freezes input for us (an ANR)
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-            window.attributes = window.attributes.apply { alpha = 0f }
+            // Not 0: a window at alpha 0 counts as not visible, so it can't take focus and a key
+            // then waits on it until the app is declared frozen. It draws nothing either way
+            window.attributes = window.attributes.apply { alpha = 0.01f }
+            // The keyboard opens for a view in the focused window, which is this one: the key
+            // capture lives here rather than in the toolbar's panel
+            (keyCapture.parent as? ViewGroup)?.removeView(keyCapture)
+            setContentView(FrameLayout(this).apply { addView(keyCapture, FrameLayout.LayoutParams(1, 1)) })
         } else {
             setContentView(root)
             if (handOffToThirdWindow()) return
@@ -209,6 +311,9 @@ open class XrStreamActivity : ComponentActivity() {
         try {
             session.scene.requestFullSpaceMode()
             rig = Entity.create(session, "rig", Pose(), session.scene.activitySpace)
+            // Hidden until the system has finished moving the origin at startup: placed before
+            // that, the screens show up at your face and then jump out
+            hideRigUntilSettled()
             barPanel = if (isHosted) {
                 PanelEntity.create(session, root, IntSize2d(BAR_WIDTH, BAR_HEIGHT), "controls", Pose(),
                     session.scene.activitySpace)
@@ -222,12 +327,15 @@ open class XrStreamActivity : ComponentActivity() {
             panels += StreamPanel("Right", RightStreamService::class.java, 1)
             handle = createHandle()
             gesturesPanel = createGesturesPanel()
+            keysPanel = createKeysPanel()
             // A system recenter moves the origin everything is placed in: place it all again
             session.scene.activitySpace.addOriginChangedListener(mainExecutor) {
-                Log.i(TAG, "activity space origin changed")
-                // The system settles the origin once just after we start: not worth a toast
-                if (rigInitialized) realign("the system moved the origin (system recenter)",
-                    quiet = SystemClock.elapsedRealtime() - rigInitializedAt < 15_000)
+                Log.i(TAG, "activity space origin changed: head was ${lastHeadPos} now ${headPose()?.translation}")
+                if (rigInitialized) realign("the system moved the origin (system recenter)")
+                if (rigHidden) {
+                    main.removeCallbacks(showRig)
+                    main.postDelayed(showRig, RIG_SETTLE_MS)
+                }
             }
             sceneReady = true
             layoutPanels()
@@ -237,6 +345,7 @@ open class XrStreamActivity : ComponentActivity() {
             return
         }
         panels.forEach { it.bind() }
+        applyScreens()
         watchTouchpad()
 
         val missing = listOf(HEAD_TRACKING, HAND_TRACKING)
@@ -253,6 +362,7 @@ open class XrStreamActivity : ComponentActivity() {
                 val now = SystemClock.elapsedRealtime()
                 updateRig(dt, now)
                 checkHands(now)
+                checkBitrate(now)
                 Choreographer.getInstance().postFrameCallback(this)
             }
         }
@@ -312,7 +422,12 @@ open class XrStreamActivity : ComponentActivity() {
             AppTypingService.keySink = null
             AppTypingService.onAppTouched = null
         }
-        if (ShellHelper.available()) shell.withService { it.stopTouchpad() }
+        // The reader is shared: the launcher copy closing after handing over to the hosted copy
+        // mustn't stop the hosted copy's reader
+        if (touchpadOwner === this) {
+            touchpadOwner = null
+            if (ShellHelper.available()) shell.withService { it.stopTouchpad() }
+        }
         shell.release()
         headless?.stop()
         main.removeCallbacksAndMessages(null)
@@ -477,7 +592,11 @@ open class XrStreamActivity : ComponentActivity() {
             this,
             sendText = { text ->
                 val app = AppTypingService.instance
-                if (keysToApp && app != null) app.appendApp(text) else panels.firstOrNull()?.call { text(text) }
+                when {
+                    keysToApp && app != null -> app.appendApp(text)
+                    armedModifiers.isNotEmpty() -> text.forEach { c -> keyCodeOf(c)?.let { withModifiers(it) } }
+                    else -> panels.firstOrNull()?.call { text(text) }
+                }
             },
             sendKey = { code ->
                 val app = AppTypingService.instance
@@ -488,7 +607,7 @@ open class XrStreamActivity : ComponentActivity() {
                         else -> Unit
                     }
                 } else {
-                    tapKey(code)
+                    withModifiers(code)
                 }
             },
         )
@@ -517,8 +636,9 @@ open class XrStreamActivity : ComponentActivity() {
         }
         menuChip = XrUi.chip(this, "☰  Menu", color = XrUi.ACCENT) { toggleMenu() }
         pointerChip = XrUi.chip(this, pointerLabel()) { cyclePointerMode() }
+        puckChip = XrUi.chip(this, puckLabel()) { togglePuckMouse() }
+        screensChip = XrUi.chip(this, screensLabel()) { cycleScreens() }
         keyboardChip = XrUi.chip(this, "⌨  Keyboard") { toggleKeyboard() }
-        rightClickChip = XrUi.chip(this, "Right-click") { setRightClick(!rightClickArmed) }
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -532,7 +652,9 @@ open class XrStreamActivity : ComponentActivity() {
             addView(XrUi.spacer(context))
             addView(pointerChip)
             addView(XrUi.spacer(context))
-            addView(rightClickChip)
+            addView(puckChip)
+            addView(XrUi.spacer(context))
+            addView(screensChip)
             addView(XrUi.spacer(context))
             gesturesChip = XrUi.chip(context, "✋  Gestures") { toggleGestures() }
             addView(gesturesChip)
@@ -586,8 +708,8 @@ open class XrStreamActivity : ComponentActivity() {
         ) + (if (mode == POINTER_MOUSE) emptyList() else listOf(
             "Index pinch, hold still" to "drag",
         )) + listOf(
-            "Middle pinch" to "right-click",
-            "Middle pinch, move" to "scroll",
+            "Two-finger pinch" to "right-click",
+            "Two-finger pinch, move" to "scroll",
             "Index pinch both hands, hold" to "recenter",
         ))
         val pad = column("Puck touchpad", listOf(
@@ -652,7 +774,7 @@ open class XrStreamActivity : ComponentActivity() {
                 "⟲  Recenter" to { recenter("menu Recenter") },
                 "Reset layout" to { resetLayout() },
                 "Swap displays" to { swapDisplays() },
-                "Realign pointer" to { realign("menu Realign pointer") },
+                "Realign pointer" to { resetSpace() },
             ), perRow = 2)
             choice("Follow", listOf("Walking", "Fixed"), if (walking) 0 else 1,
                 hint = if (headTracking) "Walking keeps the screens with you" else "Needs head tracking") {
@@ -746,7 +868,8 @@ open class XrStreamActivity : ComponentActivity() {
             }
             action("Displays & quality",
                 "${settings.leftOutput} + ${settings.rightOutput}, ${settings.width}×${settings.height} " +
-                    "@ ${settings.fps} fps, ${settings.bitrateKbps / 1000} Mbps" +
+                    "@ ${settings.fps} fps, ${currentBitrateKbps() / 1000} Mbps" +
+                    (if (isAway()) " (away: adapts to the network)" else "") +
                     if (isHosted) " (edit without the third window)" else "", "Edit…") {
                 if (isHosted) status("Settings dialogs can't show over the third window yet") else showDisplaySettings()
             }
@@ -796,12 +919,6 @@ open class XrStreamActivity : ComponentActivity() {
             .apply { bottomMargin = 16 })
     }
 
-    /** Says why the screens moved, on the toolbar and as a toast. */
-    private fun announce(text: String) {
-        status(text)
-        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
-    }
-
     private fun status(text: String) {
         Log.i(TAG, text)
         statusView.text = text
@@ -819,12 +936,6 @@ open class XrStreamActivity : ComponentActivity() {
         if (menuOpen) rebuildMenu()
     }
 
-    private fun setRightClick(armed: Boolean) {
-        rightClickArmed = armed
-        rightClickChip.text = if (armed) "Right-click armed" else "Right-click"
-        rightClickChip.background = XrUi.pressable(if (armed) XrUi.ACCENT else XrUi.CHIP, 999f)
-    }
-
     private fun setWalking(on: Boolean) {
         walking = on
         settings.walking = on
@@ -838,13 +949,88 @@ open class XrStreamActivity : ComponentActivity() {
         keyboardShown = true
         keyboardChip.background = XrUi.pressable(XrUi.ACCENT, 999f)
         main.post { keyCapture.show() }
+        keysPanel?.setEnabled(true)
+        applyRig()
     }
 
     private fun hideKeyboard() {
         keyboardShown = false
         keyboardChip.background = XrUi.pressable(XrUi.CHIP, 999f)
         keyCapture.hide()
+        keysPanel?.setEnabled(false)
+        setArmed(emptySet())
+        applyRig()
     }
+
+    // ---- Shortcut keys: a row under the toolbar while the keyboard is open ----
+
+    private var keysPanel: PanelEntity? = null
+    private val modifierChips = HashMap<Int, TextView>()
+    private var armedModifiers = emptySet<Int>()
+
+    private fun createKeysPanel(): PanelEntity {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = XrUi.rounded(XrUi.BACKGROUND, 999f, Color.argb(60, 255, 255, 255))
+            setPadding(18, 12, 18, 12)
+        }
+        fun add(label: String, onTap: () -> Unit): TextView {
+            val chip = XrUi.chip(this, label, size = 15f) { onTap() }.apply { setPadding(8, 14, 8, 14) }
+            row.addView(chip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { setMargins(4, 0, 4, 0) })
+            return chip
+        }
+        for ((label, code) in listOf(
+            "Ctrl" to KeyEvent.KEYCODE_CTRL_LEFT, "Alt" to KeyEvent.KEYCODE_ALT_LEFT,
+            "Super" to KeyEvent.KEYCODE_META_LEFT, "Shift" to KeyEvent.KEYCODE_SHIFT_LEFT,
+        )) {
+            modifierChips[code] = add(label) { tapModifier(code) }
+        }
+        for ((label, code) in listOf(
+            "Esc" to KeyEvent.KEYCODE_ESCAPE, "Tab" to KeyEvent.KEYCODE_TAB,
+            "←" to KeyEvent.KEYCODE_DPAD_LEFT, "↑" to KeyEvent.KEYCODE_DPAD_UP,
+            "↓" to KeyEvent.KEYCODE_DPAD_DOWN, "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
+            "Home" to KeyEvent.KEYCODE_MOVE_HOME, "End" to KeyEvent.KEYCODE_MOVE_END,
+            "PgUp" to KeyEvent.KEYCODE_PAGE_UP, "PgDn" to KeyEvent.KEYCODE_PAGE_DOWN,
+            "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
+        )) {
+            add(label) { withModifiers(code) }
+        }
+        val entity = PanelEntity.create(session, row, IntSize2d(KEYS_WIDTH, KEYS_HEIGHT), "keys",
+            Pose(), session.scene.activitySpace)
+        entity.setEnabled(false)
+        return entity
+    }
+
+    /** A modifier applies to the next key; tapped again before one, it's sent on its own (Super opens the launcher). */
+    private fun tapModifier(code: Int) {
+        if (code in armedModifiers) {
+            combo(*(armedModifiers.toIntArray()))
+            setArmed(emptySet())
+        } else {
+            setArmed(armedModifiers + code)
+        }
+    }
+
+    private fun setArmed(modifiers: Set<Int>) {
+        armedModifiers = modifiers
+        for ((code, chip) in modifierChips) {
+            chip.background = XrUi.pressable(if (code in modifiers) XrUi.ACCENT else XrUi.CHIP, 999f)
+        }
+    }
+
+    /** Sends a key to the PC with any armed modifiers, then clears them. */
+    private fun withModifiers(code: Int) {
+        if (armedModifiers.isEmpty()) return tapKey(code)
+        combo(*(armedModifiers.toIntArray() + code))
+        setArmed(emptySet())
+    }
+
+    /** The key that types [c] on a US layout; null if none does. */
+    private fun keyCodeOf(c: Char): Int? =
+        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(charArrayOf(c.lowercaseChar()))
+            ?.firstOrNull { it.action == KeyEvent.ACTION_DOWN && modifierOf(it.keyCode) == 0 }?.keyCode
 
     private fun layoutChanged() {
         layoutPanels()
@@ -1094,24 +1280,79 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun currentRigPose() = basePose().compose(userOffset)
 
+    /**
+     * Leaves Full Space and comes straight back, so the system rebuilds the frame it reports
+     * pointer rays in: after the origin moves at startup, rays can arrive in a shifted frame
+     * until then.
+     */
+    private fun resetSpace(reason: String = "menu Realign pointer") {
+        Log.i(TAG, "resetting space for the pointer: $reason")
+        lastSpaceReset = SystemClock.elapsedRealtime()
+        driftSeen.clear()
+        hideRigUntilSettled()
+        setMenuOpen(false)
+        runCatching { session.scene.requestHomeSpaceMode() }.onFailure { Log.w(TAG, "home space: $it") }
+        main.postDelayed({
+            runCatching { session.scene.requestFullSpaceMode() }.onFailure { Log.w(TAG, "full space: $it") }
+            main.postDelayed({
+                realign(reason)
+                main.removeCallbacks(showRig)
+                main.postDelayed(showRig, RIG_SETTLE_MS)
+            }, 500)
+        }, 400)
+    }
+
+    private var rigHidden = false
+    private val showRig = Runnable {
+        rigHidden = false
+        rig.setEnabled(true)
+    }
+
+    /** Hides the screens until the origin has stopped moving: shown RIG_SETTLE_MS after the last move, 2 s at most. */
+    private fun hideRigUntilSettled() {
+        rigHidden = true
+        rig.setEnabled(false)
+        main.removeCallbacks(showRig)
+        main.postDelayed(showRig, 3_000)
+    }
+
+    private var lastSpaceReset = 0L
+    private val driftSeen = ArrayDeque<Long>()
+
+    /**
+     * Pointer rays that disagree with the scene a few times in a row: the system's pointer frame
+     * has drifted, so reset space, as Realign pointer does. Never mid-press, at most every 30 s.
+     */
+    fun noteDrift(why: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSpaceReset < 30_000) return
+        if (driftSeen.lastOrNull()?.let { now - it < 1_000 } == true) return
+        driftSeen.addLast(now)
+        while (driftSeen.isNotEmpty() && now - driftSeen.first() > 10_000) driftSeen.removeFirst()
+        if (driftSeen.size < 3 || panels.any { it.mouseButtonHeld != 0 }) return
+        resetSpace("pointer drifted ($why)")
+    }
+
     /** Places everything again around you, keeping where you dragged the screens. */
-    private fun realign(reason: String, quiet: Boolean = false) {
+    private fun realign(reason: String) {
         val offset = userOffset
-        recenter(reason, keepsOffset = true, quiet = quiet)
+        recenter(reason, keepsOffset = true)
         userOffset = offset
         settings.rigOffset = offset
         layoutPanels()
         applyRig()
     }
 
-    private fun recenter(reason: String, keepsOffset: Boolean = false, quiet: Boolean = false) {
+    private fun recenter(reason: String, keepsOffset: Boolean = false) {
         val text = (if (keepsOffset) "Realigned: " else "Recentered: ") + reason
-        if (quiet) Log.i(TAG, text) else announce(text)
+        Log.i(TAG, text)
         userOffset = Pose()
         settings.rigOffset = null
         val head = headPose() ?: return applyRig()
         basePos = head.translation
         followPos = basePos
+        lastHeadPos = head.translation
+        walkVelocity = Vector3(0f, 0f, 0f)
         following = false
         followingHeight = false
         heightOffSince = 0
@@ -1126,8 +1367,7 @@ open class XrStreamActivity : ComponentActivity() {
         if (!rigInitialized) {
             rigInitialized = headPose() != null || !headTracking
             if (rigInitialized) {
-                rigInitializedAt = SystemClock.elapsedRealtime()
-                recenter("app start", quiet = true)
+                recenter("app start")
                 // Back where the user last dragged the screens, relative to where they look
                 settings.rigOffset?.let { userOffset = it; settings.rigOffset = it; applyRig() }
             }
@@ -1152,7 +1392,10 @@ open class XrStreamActivity : ComponentActivity() {
             followPos = Vector3(followPos.x, y, followPos.z)
             if (abs(rise) < FOLLOW_STOP) followingHeight = false
         }
-        val target = Vector3(head.translation.x, basePos.y, head.translation.z)
+        // Lead by the walking velocity: the two smoothing stages trail about 0.6 s behind, which at
+        // walking pace would bring the screens half a meter closer to your face
+        val lead = walkVelocity * FOLLOW_LEAD
+        val target = Vector3(head.translation.x + lead.x, basePos.y, head.translation.z + lead.z)
         val away = (target - basePos).length
         if (!following && away > FOLLOW_START) following = true
         if (following && away < FOLLOW_STOP && walkVelocity.length < 0.1f) following = false
@@ -1170,6 +1413,8 @@ open class XrStreamActivity : ComponentActivity() {
         lastHeadPos = head.translation
         if (previous == null || dt <= 0f) return applyRig()
         val raw = (head.translation - previous) / dt
+        // Faster than anyone walks: the origin moved under us, not you
+        if (raw.length > MAX_WALK_SPEED) return applyRig()
         walkVelocity = lerp(walkVelocity, Vector3(raw.x, 0f, raw.z), 1f - exp(-dt / 0.3f))
         val speed = walkVelocity.length
         val walkYaw = atan2(-walkVelocity.x, -walkVelocity.z)
@@ -1180,7 +1425,7 @@ open class XrStreamActivity : ComponentActivity() {
                 abs(angleDiff(walkYaw, targetYaw)) > settings.turnDegrees
             ) {
                 targetYaw = walkYaw
-                announce("Turned: following your walking direction")
+                Log.i(TAG, "Turned: following your walking direction")
             }
         } else {
             walkingSince = 0
@@ -1200,8 +1445,13 @@ open class XrStreamActivity : ComponentActivity() {
         val height = if (barPxPerMeter > 0f) pixels / barPxPerMeter else barPanel.size.height
         val z = -settings.distance + if (menuOpen) 0.45f else 0.25f
         barPanel.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height / 2, z))))
+        // Shortcut keys just above the toolbar (and the menu, when open)
+        keysPanel?.takeIf { keyboardShown }?.let { k ->
+            val h = if (barPxPerMeter > 0f) KEYS_HEIGHT / barPxPerMeter else k.size.height
+            k.setPose(rigPose.compose(Pose(Vector3(0f, barBottom + height + 0.015f + h / 2, z))))
+        }
+        // Gestures under the toolbar, out of the way of the screens and the menu
         gesturesPanel?.takeIf { gesturesOpen }?.let { g ->
-            // Under the toolbar, out of the way of the screens and the menu
             val h = if (barPxPerMeter > 0f) GESTURES_HEIGHT / barPxPerMeter else g.size.height
             g.setPose(rigPose.compose(Pose(Vector3(0f, barBottom - 0.03f - h / 2, -settings.distance + 0.25f))))
         }
@@ -1238,8 +1488,8 @@ open class XrStreamActivity : ComponentActivity() {
         if (!handTracking) return
         val left = runCatching { Hand.left(session) }.getOrNull()
         val right = runCatching { Hand.right(session) }.getOrNull()
-        checkMiddlePinch("left", left, now)
-        checkMiddlePinch("right", right, now)
+        checkTwoFingerPinch("left", left, now)
+        checkTwoFingerPinch("right", right, now)
         val both = recenterPinch(left) && recenterPinch(right)
         if (both) bothPinchedLast = now
         // Tracking drops a hand for a moment now and then: a short gap while a hand is lost
@@ -1259,7 +1509,7 @@ open class XrStreamActivity : ComponentActivity() {
         }
     }
 
-    // ---- Scroll and right-click: two fingers on the puck's touchpad, or thumb to middle finger ----
+    // ---- Scroll and right-click: two fingers on the puck's touchpad, or a two-finger pinch ----
 
     // The screen each pointer (puck, left hand, right hand) is over, if it's one of ours
     private val pointerPanel = HashMap<String, StreamPanel>()
@@ -1267,8 +1517,39 @@ open class XrStreamActivity : ComponentActivity() {
     private fun pointerKey(event: InputEvent) =
         if (event.source == InputEvent.Source.MOUSE) "mouse" else event.pointerType.toString()
 
+    private var lastRayLog = 0L
+
     private fun trackPointer(event: InputEvent, panel: StreamPanel, onIt: Boolean) {
         val key = pointerKey(event)
+        val now = SystemClock.elapsedRealtime()
+        // The puck's ray starts at your head; when it doesn't, the pointer frame has drifted
+        if (event.source == InputEvent.Source.MOUSE) {
+            headPose()?.translation?.let { head ->
+                if ((event.origin - head).length > 0.1f) noteDrift("puck ray starts ${"%.2f".format((event.origin - head).length)} m from your head")
+            }
+        }
+        if (now - lastRayLog > 2000) {
+            lastRayLog = now
+            val head = headPose()?.translation
+            Log.d(TAG, "ray debug: $key origin ${event.origin} dir ${event.direction} head $head " +
+                "origin-head ${head?.let { "%.2f m".format((event.origin - it).length) }}")
+            event.hitInfoList.firstOrNull { it.inputEntity == panel.entity }?.let { hit ->
+                val m = hit.transform
+                val d = m.data
+                val p = hit.hitPosition
+                val colMajor = p?.let { floatArrayOf(
+                    d[0] * it.x + d[4] * it.y + d[8] * it.z + d[12],
+                    d[1] * it.x + d[5] * it.y + d[9] * it.z + d[13],
+                    d[2] * it.x + d[6] * it.y + d[10] * it.z + d[14]).joinToString { v -> "%.3f".format(v) } }
+                val rowMajor = p?.let { floatArrayOf(
+                    d[0] * it.x + d[1] * it.y + d[2] * it.z + d[3],
+                    d[4] * it.x + d[5] * it.y + d[6] * it.z + d[7],
+                    d[8] * it.x + d[9] * it.y + d[10] * it.z + d[11]).joinToString { v -> "%.3f".format(v) } }
+                Log.d(TAG, "ray debug: hit $p data ${d.joinToString { "%.3f".format(it) }} col [$colMajor] row [$rowMajor] " +
+                    "entity t ${panel.entity.getPose(Space.ACTIVITY).translation} r ${panel.entity.getPose(Space.ACTIVITY).rotation} " +
+                    "scale ${panel.entity.getScale(Space.ACTIVITY)}")
+            }
+        }
         when {
             event.action == InputEvent.Action.HOVER_EXIT -> if (pointerPanel[key] === panel) pointerPanel.remove(key)
             onIt && (event.action == InputEvent.Action.HOVER_MOVE || event.action == InputEvent.Action.HOVER_ENTER ||
@@ -1279,7 +1560,10 @@ open class XrStreamActivity : ComponentActivity() {
     private fun watchTouchpad() {
         val available = ShellHelper.available()
         Log.i(TAG, "touchpad: shizuku ${if (available) "available" else "not running"}")
-        if (available) shell.withService { s -> Log.i(TAG, "touchpad: " + s.watchTouchpad(touchpadListener)) }
+        if (available) shell.withService { s ->
+            touchpadOwner = this
+            Log.i(TAG, "touchpad: " + s.watchTouchpad(touchpadListener))
+        }
     }
 
     private var touchpadScroll = 0f
@@ -1295,7 +1579,7 @@ open class XrStreamActivity : ComponentActivity() {
                     updateHandleDrag()
                     return@post
                 }
-                val panel = pointerPanel["mouse"] ?: return@post
+                val panel = (if (settings.puckPcMouse) mousePanel() else pointerPanel["mouse"]) ?: return@post
                 // Natural, like a phone: content follows the fingers
                 touchpadScroll += dy * TOUCHPAD_SCROLL
                 touchpadHScroll += -dx * TOUCHPAD_SCROLL
@@ -1305,8 +1589,100 @@ open class XrStreamActivity : ComponentActivity() {
         }
 
         override fun onTwoFingerTap() {
-            main.post { pointerPanel["mouse"]?.rightClick() }
+            main.post { mousePanel()?.rightClick() }
         }
+
+        override fun onOneFinger(action: Int, dx: Float, dy: Float) {
+            if (action != 1) Log.d(TAG, "puck finger ${if (action == 0) "down" else "up"} (pc mouse ${settings.puckPcMouse})")
+            main.post { if (settings.puckPcMouse) puckFinger(action, dx, dy) }
+        }
+    }
+
+    // ---- Puck touchpad as the PC's own mouse: relative moves, so it can't drift off the screens ----
+
+    private var fingerDownAt = 0L
+    private var fingerMoved = 0f
+    private var lastTapAt = 0L
+    private var puckDragging = false
+    private var puckMoveX = 0f
+    private var puckMoveY = 0f
+
+    /** The screen the puck's input goes to: the one it points at, else the last one used. */
+    private fun mousePanel() = pointerPanel["mouse"] ?: lastHoverPanel?.takeIf { !it.off } ?: primaryPanel()
+
+    private fun puckFinger(action: Int, dx: Float, dy: Float) {
+        val panel = mousePanel() ?: return
+        val now = SystemClock.elapsedRealtime()
+        when (action) {
+            0 -> {
+                fingerDownAt = now
+                fingerMoved = 0f
+                // Tap, then touch again straight away: drag
+                if (now - lastTapAt < DOUBLE_TAP_MS) {
+                    puckDragging = true
+                    panel.pressLeft()
+                }
+            }
+            1 -> {
+                fingerMoved += hypot(dx, dy)
+                // Faster swipes cover more of the screen
+                val gain = PUCK_MOUSE_GAIN * (1f + min(hypot(dx, dy) / 40f, 2f))
+                puckMoveX += dx * gain
+                puckMoveY += dy * gain
+                val mx = puckMoveX.toInt()
+                val my = puckMoveY.toInt()
+                if (mx != 0 || my != 0) {
+                    panel.call { mouseMove(mx, my) }
+                    puckMoveX -= mx
+                    puckMoveY -= my
+                }
+            }
+            2 -> {
+                if (puckDragging) {
+                    puckDragging = false
+                    panel.endPress()
+                } else if (now - fingerDownAt < TAP_MS && fingerMoved < TAP_SLOP) {
+                    panel.pressLeft()
+                    panel.endPress()
+                    lastTapAt = now
+                }
+            }
+        }
+    }
+
+    /** The first screen that's on: it finds the PC, launches the session and plays the sound. */
+    private fun primaryPanel() = panels.firstOrNull { !it.off }
+
+    private fun screensLabel() = when (settings.screens) {
+        SCREENS_LEFT -> "▭▯  Left only"
+        SCREENS_RIGHT -> "▯▭  Right only"
+        else -> "▭▭  Both screens"
+    }
+
+    /** Both screens, left only, right only: one screen streams half the data, handy away from home. */
+    private fun cycleScreens() {
+        settings.screens = (settings.screens + 1) % 3
+        screensChip.text = screensLabel()
+        applyScreens()
+        status(screensLabel().substringAfter("  "))
+    }
+
+    private fun applyScreens() {
+        if (panels.size < 2) return
+        val before = primaryPanel()
+        panels.first().setOff(settings.screens == SCREENS_RIGHT)
+        panels.last().setOff(settings.screens == SCREENS_LEFT)
+        // The sound and the session move to the screen that's now first
+        val after = primaryPanel()
+        if (after !== before && after != null && after.startedOnce) after.restartNow()
+    }
+
+    private fun puckLabel() = if (settings.puckPcMouse) "◉  Puck: PC" else "◉  Puck: XR"
+
+    private fun togglePuckMouse() {
+        settings.puckPcMouse = !settings.puckPcMouse
+        puckChip.text = puckLabel()
+        status(if (settings.puckPcMouse) "Puck touchpad moves the PC's mouse" else "Puck touchpad moves the XR pointer")
     }
 
     private class HandGesture {
@@ -1320,10 +1696,12 @@ open class XrStreamActivity : ComponentActivity() {
 
     private val handGestures = mapOf("left" to HandGesture(), "right" to HandGesture())
 
-    /** Thumb to middle finger: a quick pinch right-clicks; pinch and move scrolls the screen pointed at. */
-    private fun checkMiddlePinch(side: String, hand: Hand?, now: Long) {
+    /** Thumb to index and middle together: a quick pinch right-clicks; pinch and move scrolls the screen pointed at. */
+    private fun checkTwoFingerPinch(side: String, hand: Hand?, now: Long) {
         val g = handGestures.getValue(side)
-        val tip = middlePinchPoint(hand)
+        val tip = twoFingerPinchPoint(hand)
+        // The system sees an index pinch in this too: keep it from clicking or dragging
+        if (tip != null) pointedPanel(side)?.suppressHandPinch()
         if (tip == null) {
             if (g.since != 0L && !g.scrolling && now - g.since < 400) pointedPanel(side)?.rightClick()
             g.since = 0L; g.start = null; g.last = null; g.scrolling = false; g.scroll = 0f; g.hScroll = 0f
@@ -1353,17 +1731,17 @@ open class XrStreamActivity : ComponentActivity() {
         pointerPanel.entries.firstOrNull { it.key.equals(side, ignoreCase = true) }?.value
             ?: pointerPanel.entries.firstOrNull { it.key != "mouse" && it.key != "LEFT" && it.key != "RIGHT" }?.value
 
-    /** Where thumb and middle finger meet (activity space), while they pinch and the index doesn't. */
-    private fun middlePinchPoint(hand: Hand?): Vector3? {
+    /** Where the thumb meets index and middle together (activity space), while it does. */
+    private fun twoFingerPinchPoint(hand: Hand?): Vector3? {
         val state = hand?.state?.value ?: return null
         if (state.trackingState != TrackingState.TRACKING) return null
         val thumb = state.handJoints[HandJointType.THUMB_TIP] ?: return null
         val middle = state.handJoints[HandJointType.MIDDLE_TIP]?.translation ?: return null
         val index = state.handJoints[HandJointType.INDEX_TIP]?.translation ?: return null
-        // Tracked fingertips read 2-3.5 cm apart even when touching; the index finger must be
-        // clearly farther, so an index pinch isn't taken for a middle one
+        val toIndex = (thumb.translation - index).length
         val toMiddle = (thumb.translation - middle).length
-        if (toMiddle > MIDDLE_PINCH || (thumb.translation - index).length < toMiddle + 0.015f) return null
+        // A plain index pinch leaves the middle finger 3+ cm off, as tracked
+        if (toIndex > INDEX_PINCH || toMiddle > TWO_FINGER_MIDDLE) return null
         return runCatching {
             session.scene.perceptionSpace.transformPoseTo(thumb, session.scene.activitySpace).translation
         }.getOrNull()
@@ -1492,6 +1870,9 @@ open class XrStreamActivity : ComponentActivity() {
         var service: IStreamService? = null
         private var running = false
         var startedOnce = false
+        var connecting = false
+        var streamingSince = 0L  // when this stream last came up; 0 while it's down
+        var poorSince = 0L  // when the connection turned poor; 0 while it's okay
         private var attempts = 0
         private var failingSince = 0L
         private val retry = Runnable { maybeStart() }
@@ -1552,13 +1933,50 @@ open class XrStreamActivity : ComponentActivity() {
             }
         }
 
+        /** Turned off from the toolbar: no stream, nothing shown, saving its bandwidth. */
+        var off = false
+            private set
+
+        fun setOff(value: Boolean) {
+            off = value
+            if (value) {
+                main.removeCallbacks(retry)
+                call { stop() }
+                running = false
+                connecting = false
+                streamingSince = 0
+                poorSince = 0
+                endPress()
+                entity.setEnabled(false)
+                labelEntity.setEnabled(false)
+            } else {
+                entity.setEnabled(true)
+                attempts = 0
+                maybeStart()
+            }
+        }
+
         fun maybeStart() {
             main.removeCallbacks(retry)
+            if (off) return
             val s = service ?: return
             if (running) return
+            // Home or away: the left screen finds which of the PC's addresses answers first
+            val primary = this === primaryPanel()
+            if (primary && SystemClock.elapsedRealtime() - hostCheckedAt > 5_000) {
+                if (!checkingHost) checkHost { maybeStart() }
+                return
+            }
             // The second session resumes the app the first one launched
-            if (!isLeft && !panels.first().startedOnce) {
+            if (!primary && primaryPanel()?.startedOnce != true) {
                 showLabel("$name: waiting for the left display")
+                return
+            }
+            // One screen connects at a time: overlapping launches can hand one screen the other's
+            // keys, which fails the encrypted handshake used away from home
+            if (panels.any { it !== this && it.connecting }) {
+                main.removeCallbacks(retry)
+                main.postDelayed(retry, 1_000)
                 return
             }
             val args = target.toArgs().apply {
@@ -1566,21 +1984,26 @@ open class XrStreamActivity : ComponentActivity() {
                 putInt(StreamArgs.WIDTH, settings.width)
                 putInt(StreamArgs.HEIGHT, settings.height)
                 putInt(StreamArgs.FPS, settings.fps)
-                putInt(StreamArgs.BITRATE_KBPS, settings.bitrateKbps)
+                putInt(StreamArgs.BITRATE_KBPS, currentBitrateKbps())
                 // One process plays the PC's sound
-                putBoolean(StreamArgs.AUDIO, isLeft && settings.audio)
+                putBoolean(StreamArgs.AUDIO, primary && settings.audio)
             }
             running = true
+            connecting = true
             showLabel("$name: connecting")
             try {
                 s.start(entity.getSurface(), args, callback)
             } catch (e: RemoteException) {
                 running = false
+                connecting = false
                 scheduleRetry("start failed: ${e.message}")
             }
         }
 
         fun restartNow() {
+            // Our own restart, not a drop: keep onTerminated from stepping the bitrate down again
+            streamingSince = 0
+            poorSince = 0
             call { stop() }
             running = false
             attempts = 0
@@ -1602,20 +2025,35 @@ open class XrStreamActivity : ComponentActivity() {
             override fun onStage(stage: String) = main.post { showLabel("$name: $stage") }.let { }
 
             override fun onStarted() = main.post {
+                connecting = false
+                streamingSince = SystemClock.elapsedRealtime()
                 attempts = 0
                 failingSince = 0
                 labelEntity.setEnabled(false)
                 val first = !startedOnce
                 startedOnce = true
-                if (isLeft && first) panels.drop(1).forEach { it.maybeStart() }
+                if (first && this@StreamPanel === primaryPanel()) panels.filter { it !== this@StreamPanel }.forEach { it.maybeStart() }
             }.let { }
 
             override fun onTerminated(errorCode: Int, message: String) = main.post {
                 running = false
+                connecting = false
+                if (off) return@post
+                // A stream that was up and dropped: likely the link couldn't carry it
+                val dropped = streamingSince != 0L
+                streamingSince = 0
+                if (dropped && stepBitrate(-1, "$name dropped")) return@post
                 scheduleRetry(message)
             }.let { }
 
             override fun onMessage(message: String) = main.post { status("$name: $message") }.let { }
+
+            override fun onConnectionStatus(status: Int) = main.post {
+                poorSince = if (status == MoonBridge.CONN_STATUS_POOR) {
+                    lastPoorAt = SystemClock.elapsedRealtime()
+                    if (poorSince == 0L) SystemClock.elapsedRealtime() else poorSince
+                } else 0L
+            }.let { }
         }
 
         private fun showLabel(text: String) {
@@ -1629,9 +2067,32 @@ open class XrStreamActivity : ComponentActivity() {
         // Touch:    hover moves the cursor; pinch = click; pinch+move = scroll; pinch held still = drag
         // Trackpad: cursor moves only with pinch+move (relative); pinch = click; pinch held still = drag
 
+        private var handPinchSuppressed = false
+        private var suppressedAt = 0L
+
+        /** A two-finger pinch is under way: this hand's index pinch mustn't click or drag. */
+        fun suppressHandPinch() {
+            if (!handPinchSuppressed) endPress()
+            handPinchSuppressed = true
+            suppressedAt = SystemClock.elapsedRealtime()
+        }
+
         private fun onRay(event: InputEvent) {
             val hit = event.hitInfoList.firstOrNull { it.inputEntity == entity }
             trackPointer(event, this, hit != null)
+            // A new pinch long after the two-finger one ended: that pinch's release went missing
+            if (handPinchSuppressed && event.action == InputEvent.Action.DOWN &&
+                SystemClock.elapsedRealtime() - suppressedAt > 300) handPinchSuppressed = false
+            if (handPinchSuppressed && event.source == InputEvent.Source.HANDS &&
+                event.action != InputEvent.Action.HOVER_MOVE && event.action != InputEvent.Action.HOVER_ENTER &&
+                event.action != InputEvent.Action.HOVER_EXIT
+            ) {
+                if (event.action == InputEvent.Action.UP || event.action == InputEvent.Action.CANCEL) {
+                    handPinchSuppressed = false
+                    gesture = Gesture.IDLE
+                }
+                return
+            }
             if (hit == null) {
                 if (event.action == InputEvent.Action.CANCEL || event.action == InputEvent.Action.UP) panels.forEach { it.endPress() }
                 // A drag that leaves this screen carries on across the other one: both sessions
@@ -1660,11 +2121,15 @@ open class XrStreamActivity : ComponentActivity() {
                 if (releasing) panels.forEach { it.endPress() }
                 return
             }
-            val (x, y) = toPixels(hitPosition)
-            checkAlignment(x, y, event)
+            // Our own crossing of the pointer ray with the screen: the system's hit position can
+            // drift off it after the origin moves at startup, mirrored on the two screens
+            val (x, y) = rayToPixels(event.origin, event.direction) ?: toPixels(hitPosition)
+            toPixels(hitPosition).let { (hx, hy) -> checkAlignment(hx, hy, event) }
             lastHoverPanel = this
             val w = settings.width
             val h = settings.height
+            // The puck is driving the PC's mouse directly: its XR pointer mustn't click too
+            if (event.source == InputEvent.Source.MOUSE && settings.puckPcMouse) return
             if (event.source == InputEvent.Source.MOUSE) {
                 when (event.action) {
                     InputEvent.Action.DOWN -> {
@@ -1741,9 +2206,10 @@ open class XrStreamActivity : ComponentActivity() {
             val (rx, ry) = rayToPixels(event.origin, event.direction) ?: return
             if (abs(rx - x) < settings.width / 20 && abs(ry - y) < settings.height / 20) return
             val now = SystemClock.elapsedRealtime()
-            if (now - lastMisalignLog < 2000) return
+            if (now - lastMisalignLog < 1000) return
             lastMisalignLog = now
             Log.w(TAG, "$name: pointer misaligned: hit ($x, $y) ray ($rx, $ry) source ${event.source}")
+            noteDrift("$name hit and ray disagree")
         }
 
         private fun dragOnto(event: InputEvent) {
@@ -1807,18 +2273,15 @@ open class XrStreamActivity : ComponentActivity() {
             call { mouseButton(false, button) }
         }
 
+        fun pressLeft() = pressButton()
+
         private fun pressButton() {
             mouseButtonHeld = takeButton()
             val button = mouseButtonHeld
             call { mouseButton(true, button) }
         }
 
-        private fun takeButton(): Int {
-            if (!rightClickArmed) return MouseButtonPacket.BUTTON_LEFT.toInt()
-            main.post { setRightClick(false) }
-            rightClickArmed = false
-            return MouseButtonPacket.BUTTON_RIGHT.toInt()
-        }
+        private fun takeButton() = MouseButtonPacket.BUTTON_LEFT.toInt()
 
         fun endPress() {
             if (mouseButtonHeld != 0) {
@@ -1858,16 +2321,31 @@ open class XrStreamActivity : ComponentActivity() {
         private const val BAR_HEIGHT = 120
         private const val MENU_HEIGHT = 980
         private const val GESTURES_WIDTH = 1500
+        private const val KEYS_WIDTH = 1500
+        private const val KEYS_HEIGHT = 96
         private const val GESTURES_HEIGHT = 470
+        private const val PUCK_MOUSE_GAIN = 0.5f  // PC pixels per touchpad unit (25 per mm), before speed-up
+        private const val TAP_MS = 250L
+        private const val TAP_SLOP = 50f  // touchpad units
+        private const val DOUBLE_TAP_MS = 300L
         private const val TOUCHPAD_SCROLL = 1.2f  // wheel units per touchpad unit (25 per mm)
         private const val HAND_SCROLL = 8000f  // wheel units per meter: a notch per 1.5 cm
         private const val TOUCHPAD_DEPTH = 0.002f  // meters per touchpad unit (25 per mm) of finger centroid
         private const val HANDLE_PUSH_GAIN = 3f  // screen distance per meter the hand pushes along the ray
         private const val INDEX_PINCH = 0.03f  // thumb to index tip, as tracked, when pinched
-        private const val MIDDLE_PINCH = 0.035f
+        private const val TWO_FINGER_MIDDLE = 0.028f  // thumb to middle tip, as tracked, touching
         private const val RECENTER_PINCH = 0.025f  // firmer, so resting hands don't recenter
         private const val FOLLOW_START = 0.15f  // meters you move off before the screens start to follow
         private const val FOLLOW_STOP = 0.03f
+        /** The activity whose listener the shared touchpad reader reports to. */
+        private var touchpadOwner: XrStreamActivity? = null
+        const val SCREENS_BOTH = 0
+        const val SCREENS_LEFT = 1
+        const val SCREENS_RIGHT = 2
+        private const val MAX_WALK_SPEED = 3f  // m/s
+        private const val RIG_SETTLE_MS = 1_200L
+        private val AWAY_STEPS = listOf(31_000, 20_000, 12_000, 8_000, 5_000)  // kbps per screen, high to low
+        private const val FOLLOW_LEAD = 0.6f  // seconds of walking velocity to aim ahead by
         private const val HEIGHT_START = 0.12f  // meters your head rises or drops before the screens follow
         private const val HEIGHT_DELAY_MS = 500L  // ...and for how long, so step bob never counts
         private const val WALK_SPEED = 0.35f  // m/s of steady walking before the heading follows it
@@ -1990,12 +2468,26 @@ class XrSettings(context: Context) {
     var bitrateKbps: Int
         get() = p.getInt("bitrateKbps", 40_000)
         set(v) = p.edit().putInt("bitrateKbps", v).apply()
+
+    /** Away from home, the last bitrate per screen that held up; starts at 12 Mbps. */
+    var awayBitrateKbps: Int
+        get() = p.getInt("awayBitrateKbps", 12_000)
+        set(v) = p.edit().putInt("awayBitrateKbps", v).apply()
     var audio: Boolean
         get() = p.getBoolean("audio", true)
         set(v) = p.edit().putBoolean("audio", v).apply()
     var walking: Boolean
         get() = p.getBoolean("walking", true)
         set(v) = p.edit().putBoolean("walking", v).apply()
+    /** Which screens stream: SCREENS_BOTH, SCREENS_LEFT or SCREENS_RIGHT. */
+    var screens: Int
+        get() = p.getInt("screens", 0)
+        set(v) = p.edit().putInt("screens", v).apply()
+
+    /** The puck's touchpad moves the PC's mouse directly instead of the XR pointer. */
+    var puckPcMouse: Boolean
+        get() = p.getBoolean("puckPcMouse", false)
+        set(v) = p.edit().putBoolean("puckPcMouse", v).apply()
     var pointerMode: Int
         get() = p.getInt("pointerMode", 0)
         set(v) = p.edit().putInt("pointerMode", v).apply()

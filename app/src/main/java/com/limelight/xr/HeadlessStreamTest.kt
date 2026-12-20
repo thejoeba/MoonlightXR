@@ -111,6 +111,7 @@ class HeadlessStreamTest(
                 }
                 override fun onTerminated(errorCode: Int, message: String) = Log.w(TAG, "$name: ended: $message").let { }
                 override fun onMessage(message: String) = Log.i(TAG, "$name: $message").let { }
+                override fun onConnectionStatus(status: Int) = Log.i(TAG, "$name: connection status $status").let { }
             })
         }
     }

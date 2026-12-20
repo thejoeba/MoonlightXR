@@ -7,4 +7,7 @@ interface ITouchpadListener {
 
     // A quick two-finger tap.
     oneway void onTwoFingerTap();
+
+    // One finger: action 0 down, 1 moved by (dx, dy), 2 lifted; touchpad units, +y toward you.
+    oneway void onOneFinger(int action, float dx, float dy);
 }

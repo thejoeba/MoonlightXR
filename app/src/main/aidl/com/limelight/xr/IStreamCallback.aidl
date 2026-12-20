@@ -5,4 +5,6 @@ oneway interface IStreamCallback {
     void onStarted();
     void onTerminated(int errorCode, String message);
     void onMessage(String message);
+    // MoonBridge.CONN_STATUS_OKAY or CONN_STATUS_POOR, as the connection reports it
+    void onConnectionStatus(int status);
 }

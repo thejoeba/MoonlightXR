@@ -24,29 +24,43 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
     override fun destroy() = exitProcess(0)
 
     override fun hostIn(pkg: String, hostComponent: String): String = try {
+        val host = ComponentName.unflattenFromString(hostComponent)
+        var task = settledTask(pkg)
+        var out = am("start", "--task", task.id.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
+        // A cold start can still clear the task under us (its splash opens the main screen with
+        // CLEAR_TASK): check, and attach again over whatever settled
+        for (attempt in 1..2) {
+            Thread.sleep(1_500)
+            if (tasks(50).firstOrNull { it.id == task.id }?.top == host) break
+            task = settledTask(pkg)
+            out = "re-attached: " + am("start", "--task", task.id.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
+        }
+        "ok: task ${task.id} over ${task.top?.shortClassName}; $out"
+    } catch (t: Throwable) {
+        Log.e(TAG, "hostIn failed", t)
+        "failed: ${t.javaClass.simpleName}: ${t.message}"
+    }
+
+    /** Waits for pkg's task to show one of its real screens for a moment, not a splash or trampoline. */
+    private fun settledTask(pkg: String): TaskSnapshot {
         val deadline = System.currentTimeMillis() + 20_000
-        var task: TaskSnapshot? = null
         var stableKey = ""
         var stableSince = 0L
         while (System.currentTimeMillis() < deadline) {
             val t = tasks(50).firstOrNull { it.top?.packageName == pkg }
-            val key = t?.let { "${it.id}/${it.top?.className}" }.orEmpty()
+            val passing = t?.top?.className?.let { TRANSIENT_SCREEN.containsMatchIn(it) } ?: true
+            val key = if (passing) "" else "${t!!.id}/${t.top?.className}"
             if (key.isNotEmpty() && key == stableKey) {
                 // Attach almost at once, so the app is hardly seen before we hide it until it has
                 // its size. If it then opens another screen over us, onPause puts us back on top
-                if (System.currentTimeMillis() - stableSince > 300) { task = t; break }
+                if (System.currentTimeMillis() - stableSince > 300) return t!!
             } else {
                 stableKey = key
                 stableSince = System.currentTimeMillis()
             }
             Thread.sleep(100)
         }
-        val t = task ?: throw IllegalStateException("$pkg didn't settle into a task")
-        val out = am("start", "--task", t.id.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
-        "ok: task ${t.id} over ${t.top?.shortClassName}; $out"
-    } catch (t: Throwable) {
-        Log.e(TAG, "hostIn failed", t)
-        "failed: ${t.javaClass.simpleName}: ${t.message}"
+        throw IllegalStateException("$pkg didn't settle into a task")
     }
 
     override fun hasTask(pkg: String): Boolean =
@@ -124,6 +138,9 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
         var scrolling = false
         var startedAt = 0L
         var startX = 0f; var startY = 0f; var lastX = 0f; var lastY = 0f
+        var one = false
+        var oneX = 0f; var oneY = 0f
+        Log.i(TAG, "touchpad reader started on ${device.path}")
         val event = ByteArray(24)  // struct input_event on 64-bit: timeval(16) type(2) code(2) value(4)
         try {
             java.io.FileInputStream(device).use { input ->
@@ -133,7 +150,7 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
                     var read = 0
                     while (read < 24) {
                         val n = input.read(event, read, 24 - read)
-                        if (n < 0) return
+                        if (n < 0) { Log.w(TAG, "touchpad reader: end of input"); return }
                         read += n
                     }
                     val type = buffer.getShort(16).toInt()
@@ -146,6 +163,22 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
                         type == EV_ABS && code == ABS_MT_POSITION_Y -> slots.getOrPut(slot) { FloatArray(2) }[1] = value.toFloat()
                         type == EV_SYN && code == SYN_REPORT -> {
                             val now = System.currentTimeMillis()
+                            // One finger, before any second one joins: reported for the PC-mouse mode
+                            if (active.size == 1 && !two) {
+                                val p = slots[active.first()]
+                                if (p != null) {
+                                    if (!one) {
+                                        one = true; oneX = p[0]; oneY = p[1]
+                                        listener.onOneFinger(0, 0f, 0f)
+                                    } else if (p[0] != oneX || p[1] != oneY) {
+                                        listener.onOneFinger(1, p[0] - oneX, p[1] - oneY)
+                                        oneX = p[0]; oneY = p[1]
+                                    }
+                                }
+                            } else if (one) {
+                                one = false
+                                listener.onOneFinger(2, 0f, 0f)
+                            }
                             if (active.size >= 2) {
                                 val points = active.mapNotNull { slots[it] }
                                 val x = points.map { it[0] }.average().toFloat()
@@ -173,6 +206,8 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
             }
         } catch (t: Throwable) {
             Log.w(TAG, "touchpad reader stopped: $t")
+        } finally {
+            Log.i(TAG, "touchpad reader done (current: ${touchpadThread === Thread.currentThread()})")
         }
     }
 
@@ -199,6 +234,8 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
     companion object {
         private const val TAG = "MoonlightXR"
         private const val TOUCHPAD_NAME = "IQS9150"
+        // Screens apps pass through on the way to their real one
+        private val TRANSIENT_SCREEN = Regex("splash|launcher|trampoline", RegexOption.IGNORE_CASE)
         private const val EV_SYN = 0
         private const val EV_ABS = 3
         private const val SYN_REPORT = 0
