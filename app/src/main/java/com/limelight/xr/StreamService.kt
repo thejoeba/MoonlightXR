@@ -56,6 +56,16 @@ abstract class StreamService : Service() {
             main.post { stopStream() }
         }
 
+        override fun stopNow() {
+            val done = java.util.concurrent.CountDownLatch(1)
+            main.post {
+                val c = conn
+                conn = null
+                if (c == null) done.countDown() else Thread { c.stop(); done.countDown() }.start()
+            }
+            done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+        }
+
         override fun mousePosition(x: Int, y: Int, refWidth: Int, refHeight: Int) {
             conn?.sendMousePosition(x.toShort(), y.toShort(), refWidth.toShort(), refHeight.toShort())
         }

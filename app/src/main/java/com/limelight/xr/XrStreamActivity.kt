@@ -95,6 +95,8 @@ open class XrStreamActivity : ComponentActivity() {
     private val shell by lazy { ShellHelper(this) { msg -> runOnUiThread { status(msg) } } }
     private var keysToApp = false
     private lateinit var keysChip: TextView
+    private var refreshPanel: PanelEntity? = null
+    private var refreshShown = false
     private var appPickerOpen = false
 
 
@@ -348,6 +350,14 @@ open class XrStreamActivity : ComponentActivity() {
             // becomes a panel of its own. It stays focusable: we're the focused app, and a key
             // with no focused window to go to freezes input for us (an ANR)
             window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            // One pixel, not the app's whole window: covering it, accessibility counts the app's
+            // window as hidden and leaves it out, so its taps, text boxes and buttons never reach
+            // the typing service. At the bottom middle, as the keyboard opens next to it
+            window.setLayout(1, 1)
+            window.setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+            // Focus coming back here (after each letter typed into the app) mustn't close the keyboard
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED)
             // Not 0: a window at alpha 0 counts as not visible, so it can't take focus and a key
             // then waits on it until the app is declared frozen. It draws nothing either way
             window.attributes = window.attributes.apply { alpha = 0.01f }
@@ -390,11 +400,19 @@ open class XrStreamActivity : ComponentActivity() {
             panels += StreamPanel("Right", RightStreamService::class.java, 1)
             handle = createHandle()
             gesturesPanel = createGesturesPanel()
+            if (isHosted) refreshPanel = createRefreshPanel()
             keysPanel = createKeysPanel()
             // A system recenter moves the origin everything is placed in: place it all again
             session.scene.activitySpace.addOriginChangedListener(mainExecutor) {
-                Log.i(TAG, "activity space origin changed: head was ${lastHeadPos} now ${headPose()?.translation}")
-                if (rigInitialized) realign("the system moved the origin (system recenter)")
+                val was = lastHeadPos
+                val now = headPose()?.translation
+                Log.i(TAG, "activity space origin changed: head was $was now $now")
+                // The app opening one of its screens reports this too, with nothing moved: realigning
+                // then would swing the screens to wherever you happen to look
+                val jumped = was == null || now == null || (now - was).length > ORIGIN_JUMP
+                if (rigInitialized && jumped && !placeFromCarried("refreshed, then the origin moved")) {
+                    realign("the system moved the origin (system recenter)")
+                }
                 if (rigHidden) {
                     main.removeCallbacks(showRig)
                     main.postDelayed(showRig, RIG_SETTLE_MS)
@@ -421,7 +439,7 @@ open class XrStreamActivity : ComponentActivity() {
         var lastFrame = 0L
         val frame = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
-                if (isDestroyed) return
+                if (isDestroyed || isFinishing) return
                 val dt = if (lastFrame == 0L) 0.016f else ((frameTimeNanos - lastFrame) / 1e9f).coerceIn(0f, 0.1f)
                 lastFrame = frameTimeNanos
                 val now = SystemClock.elapsedRealtime()
@@ -454,6 +472,12 @@ open class XrStreamActivity : ComponentActivity() {
         if (stoppedAt != 0L) {
             Log.i(TAG, "back on top ${SystemClock.elapsedRealtime() - stoppedAt} ms after pause")
             stoppedAt = 0L
+            // One of the app's screens is under us now: when it closes, offer a refresh
+            if (isHosted) setRefreshShown(false)
+            if (isHosted && !watchingCover) {
+                watchingCover = true
+                main.postDelayed(::watchCover, COVER_POLL_MS)
+            }
             if (sceneReady) for (delayMs in longArrayOf(0, 250, 1000)) main.postDelayed({ layoutPanels(); applyRig() }, delayMs)
         }
     }
@@ -500,6 +524,156 @@ open class XrStreamActivity : ComponentActivity() {
         main.removeCallbacksAndMessages(null)
         panels.forEach { it.release() }
         super.onDestroy()
+        // Outlives this activity: its own helper connection goes with it
+        hostNext?.invoke()
+        hostNext = null
+    }
+
+    // ---- Refresh: when the third-window app stops responding under us ----
+
+    private var watchingCover = false
+    private var coverDepth = 0
+
+    /**
+     * While one of the app's own screens (a player, say) is open under us, checks for it to
+     * close; then offers a refresh above the app, so its main screen can get what that screen
+     * sent back. Not by itself: most screens closing (a chat, a room) need none, and a refresh
+     * blinks the window and reconnects the PC screens.
+     */
+    private fun watchCover() {
+        if (isDestroyed || isFinishing) return
+        val id = taskId
+        shell.withService { s ->
+            val depth = s.taskActivities(id).size
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (depth > coverDepth) coverDepth = depth
+                when {
+                    depth in 1 until coverDepth && depth <= 2 -> {
+                        watchingCover = false
+                        coverDepth = 0
+                        setRefreshShown(true)
+                    }
+                    depth in 1 until coverDepth -> {
+                        coverDepth = depth
+                        main.postDelayed(::watchCover, COVER_POLL_MS)
+                    }
+                    depth <= 2 && coverDepth <= 2 -> {
+                        watchingCover = false
+                        coverDepth = 0
+                    }
+                    else -> main.postDelayed(::watchCover, COVER_POLL_MS)
+                }
+            }
+        }
+    }
+
+    /**
+     * Lets the app's main screen resume. It's never the resumed one while we're on top, and
+     * some apps ignore what's asked until it is: after a player closes, a file manager may not
+     * open another. We step off the top (bringing its screen forward instead clears us out of
+     * the task, ending Full Space), and a moment later the shell helper puts a new host back
+     * over it, with the screens and the window where they were.
+     */
+    private fun wakeApp() {
+        val app = hostedApp ?: return
+        Log.i(TAG, "refresh: letting $app resume, then back on top")
+        carryRig()
+        refreshing = true
+        keepStreams()
+        val host = hostedComponent()
+        val id = taskId
+        // The next host starts the streams again anyway. Stopped first, as a decoder still
+        // drawing into this host's Surface once it's gone crashes its stream process
+        val services = panels.mapNotNull { it.service }
+        Thread {
+            services.forEach { runCatching { it.stopNow() } }
+            runOnUiThread {
+                // The next host starts once this one is gone (onDestroy): its XR scene tearing
+                // down while the next one's is up in the same process crashes the runtime
+                hostNext = { keeper(applicationContext).withService { s ->
+                    Thread.sleep(WAKE_MS)
+                    Log.i(TAG, "back over $app: " + s.hostAgain(id, app, host))
+                } }
+                panels.forEach { it.release() }
+                disposeScene()
+                finish()
+            }
+        }.start()
+    }
+
+    /**
+     * Removes our panels and screens while Full Space is still up. Hosted, stepping off the app
+     * ends Full Space at once, and the screens' video surfaces cleaned up after that (in the
+     * background, as the activity goes) crash the XR runtime.
+     */
+    private fun disposeScene() {
+        if (!sceneReady) return
+        sceneReady = false
+        runCatching {
+            panels.forEach { it.dispose() }
+            listOfNotNull(refreshPanel, keysPanel, gesturesPanel).forEach { it.dispose() }
+            if (::handle.isInitialized) handle.dispose()
+            if (isHosted && ::barPanel.isInitialized) barPanel.dispose()
+            if (::rig.isInitialized) rig.dispose()
+        }.onFailure { Log.w(TAG, "disposing the scene failed", it) }
+    }
+
+    /** Starts the host replacing this one on a refresh; run once this one is destroyed. */
+    private var hostNext: (() -> Unit)? = null
+
+    /** Set once a refresh is handing over to the next host: the streams stopping isn't a drop. */
+    private var refreshing = false
+
+    /**
+     * Holds the stream processes for a few seconds while the next host replaces this one:
+     * with nobody bound for a moment they'd be torn down, and starting them again is slower.
+     */
+    private fun keepStreams() {
+        val context = applicationContext
+        for (service in listOf(LeftStreamService::class.java, RightStreamService::class.java)) {
+            val holder = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName, binder: IBinder) = Unit
+                override fun onServiceDisconnected(name: ComponentName) = Unit
+            }
+            if (context.bindService(Intent(context, service), holder, Context.BIND_AUTO_CREATE)) {
+                Handler(Looper.getMainLooper()).postDelayed({ runCatching { context.unbindService(holder) } }, STREAM_KEEP_MS)
+            }
+        }
+    }
+
+    /**
+     * Keeps where the screens are placed from, relative to your head, for the host that replaces
+     * this one on a refresh. Not in world terms: the new Full Space session has its own origin
+     * (and perception space), and you hardly move during the blink.
+     */
+    private fun carryRig() {
+        if (!sceneReady || !rigInitialized) return
+        val head = headPose() ?: return
+        carriedRig = Pose(head.translation, yawQuat(yawOf(head))).inverse.compose(Pose(basePos, yawQuat(baseYaw)))
+        carriedOffset = userOffset
+        carriedFor = hostedApp
+        carriedAt = SystemClock.elapsedRealtime()
+    }
+
+    /**
+     * Places everything where the host before this one had it, for a few seconds after a
+     * refresh: the new Full Space session moves the origin once it's up, and placing from your
+     * head then would move everything. False when there's nothing carried (or it's too old).
+     */
+    private fun placeFromCarried(reason: String): Boolean {
+        val world = carriedRig ?: return false
+        if (carriedFor != hostedApp || SystemClock.elapsedRealtime() - carriedAt > CARRY_MS) {
+            carriedRig = null
+            return false
+        }
+        val head = headPose() ?: return false
+        recenter(reason, from = Pose(head.translation, yawQuat(yawOf(head))).compose(world))
+        userOffset = carriedOffset
+        settings.rigOffset = carriedOffset
+        layoutPanels()
+        applyRig()
+        return true
     }
 
     private fun exit() {
@@ -507,6 +681,7 @@ open class XrStreamActivity : ComponentActivity() {
         // Hosted, the task is the app's own: leave it running, out of sight. Finishing first
         // keeps onPause from putting us back on top
         if (isHosted) {
+            disposeScene()
             finish()
             moveTaskToBack(true)
         } else {
@@ -534,8 +709,7 @@ open class XrStreamActivity : ComponentActivity() {
     }
 
     private fun openThirdWindow(pkg: String) {
-        val launch = packageManager.getLaunchIntentForPackage(pkg)
-            ?: return status("${appLabel(pkg)} can't be opened")
+        val launch = launchIntent(pkg) ?: return status("${appLabel(pkg)} can't be opened")
         status("Opening ${appLabel(pkg)}…")
         val started = shell.withService { s ->
             // Open it at the size it'll have once attached, so it doesn't jump from its default
@@ -545,7 +719,8 @@ open class XrStreamActivity : ComponentActivity() {
             // Already running: attach to it as it is. Its launcher would open a tablet-sized
             // screen first, which the headset shows before we can hide it
             if (!s.hasTask(pkg)) runOnUiThread { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options) }
-            s.enableAccessibility("$packageName/${AppTypingService::class.java.name}")
+            Log.i(TAG, "typing service: " + s.enableAccessibility("$packageName/${AppTypingService::class.java.name}",
+                AppTypingService.instance != null))
             val result = s.hostIn(pkg, hostedComponent())
             Log.i(TAG, "third window: $result")
             runOnUiThread {
@@ -557,6 +732,17 @@ open class XrStreamActivity : ComponentActivity() {
             }
         }
         if (!started) status("Third window needs Shizuku running")
+    }
+
+    /**
+     * An exported launcher screen of pkg. The package's default launch intent can name one that
+     * isn't exported (an INFO screen), which throws a SecurityException when started.
+     */
+    private fun launchIntent(pkg: String): Intent? {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+        val exported = packageManager.queryIntentActivities(query, 0).firstOrNull { it.activityInfo.exported }
+        return exported?.let { Intent(query).setClassName(pkg, it.activityInfo.name) }
+            ?: packageManager.getLaunchIntentForPackage(pkg)
     }
 
     private fun closeThirdWindow() {
@@ -587,7 +773,25 @@ open class XrStreamActivity : ComponentActivity() {
         val pkg = hostedApp ?: return
         AppTypingService.hostedPackage = pkg
         AppTypingService.keySink = { event -> if (keysToApp) false else sendKeyToPc(event) }
-        AppTypingService.onAppTouched = { main.post { setKeysToApp(true) } }
+        // A tap in the app takes the focus, and the keyboard with it: once focus is back here, it
+        // reopens. A text field there opens the keyboard by itself, and anything else closes it
+        // again if it opened that way
+        AppTypingService.onAppTouched = { editable ->
+            main.post {
+                setKeysToApp(true)
+                when {
+                    editable && !keyboardShown -> {
+                        Log.i(TAG, "text field tapped: keyboard opens")
+                        showKeyboard(auto = true)
+                    }
+                    !editable && keyboardShown && keyboardAuto -> {
+                        Log.i(TAG, "left the text field: keyboard closes")
+                        hideKeyboard()
+                    }
+                    else -> reopenKeyboard()
+                }
+            }
+        }
         keysToApp = false
         val window = session.scene.mainPanelEntity
         // The system's own pixels-per-meter for this window, before we resize it: sizing it in
@@ -1064,16 +1268,60 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun toggleKeyboard() = if (keyboardShown) hideKeyboard() else showKeyboard()
 
-    private fun showKeyboard() {
+    // The keyboard opened by itself for a text field in the app (not with the button): it
+    // closes by itself too
+    private var keyboardAuto = false
+
+    // Whether the keyboard is meant to be open is tracked here rather than read back: the
+    // window insets say it's hidden even while it shows
+    private fun showKeyboard(auto: Boolean = false) {
         keyboardShown = true
+        keyboardAuto = auto
         keyboardChip.background = XrUi.pressable(XrUi.ACCENT, TOOLBAR_RADIUS)
-        main.post { keyCapture.show() }
+        if (isHosted && keysToApp) openKeyboardInHost(tries = 4) else main.post { keyCapture.show() }
         keysPanel?.setEnabled(true)
         applyRig()
     }
 
+    /**
+     * Opens the keyboard for the host window while typing into the app. Opened from the
+     * toolbar it would close at the first letter (focus comes back to the host after each
+     * one), so first the app's field is touched, which sends focus to the host. The app's
+     * windows can be missing just after a tap on the toolbar, so it tries a few times.
+     */
+    private fun openKeyboardInHost(tries: Int) {
+        if (!keyboardShown || isDestroyed) return
+        if (AppTypingService.instance?.touchApp() == true) {
+            main.postDelayed({ if (keyboardShown && !isDestroyed) keyCapture.show() }, 600)
+        } else if (tries > 1) {
+            main.postDelayed({ openKeyboardInHost(tries - 1) }, 200)
+        } else {
+            keyCapture.show()
+        }
+    }
+
+    /** Opens the keyboard again if it's meant to be open, after the app took the focus. */
+    private fun reopenKeyboard() {
+        if (!keyboardShown) return
+        // Focus comes back here a moment after the app had it (once the pointer leaves it)
+        for (wait in longArrayOf(400, 1000, 2000)) {
+            main.postDelayed({ if (keyboardShown && !isDestroyed) keyCapture.show() }, wait)
+        }
+    }
+
+    // After each letter typed into the app, focus comes back to this window; with no editor
+    // focused in it the system closes the keyboard, so the key capture takes focus and opens it
+    // again here
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !isHosted || !::keyCapture.isInitialized) return
+        keyCapture.requestFocus()
+        if (keyboardShown) main.post { if (keyboardShown) keyCapture.show() }
+    }
+
     private fun hideKeyboard() {
         keyboardShown = false
+        keyboardAuto = false
         keyboardChip.background = XrUi.pressable(XrUi.CHIP, TOOLBAR_RADIUS)
         keyCapture.hide()
         keysPanel?.setEnabled(false)
@@ -1086,6 +1334,48 @@ open class XrStreamActivity : ComponentActivity() {
     private var keysPanel: PanelEntity? = null
     private val modifierChips = HashMap<Int, TextView>()
     private var armedModifiers = emptySet<Int>()
+
+    /**
+     * A Refresh button above the app, offered once one of its screens (a player, say) has
+     * closed: some apps won't open another until their main screen has resumed, which it can't
+     * while we're on top.
+     */
+    private fun createRefreshPanel(): PanelEntity {
+        // Styled like the move pill under the screens: refresh on the left, dismiss on the right
+        fun part(label: String, onTap: () -> Unit) = TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(XrUi.MUTED)
+            gravity = Gravity.CENTER
+            background = XrUi.pressable(Color.TRANSPARENT, 999f)
+            setOnClickListener { onTap() }
+        }
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = XrUi.rounded(Color.argb(215, 30, 33, 42), 999f, Color.argb(70, 255, 255, 255))
+            addView(part("↻   refresh") { setRefreshShown(false); wakeApp() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addView(View(context).apply { setBackgroundColor(Color.argb(70, 255, 255, 255)) },
+                LinearLayout.LayoutParams(2, ViewGroup.LayoutParams.MATCH_PARENT).apply { setMargins(0, 14, 0, 14) })
+            addView(part("✕") { setRefreshShown(false) }, LinearLayout.LayoutParams(110, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        // The panel is taller than the pill so it's easy to hit; the margin is transparent
+        val holder = FrameLayout(this).apply {
+            addView(pill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 64, Gravity.CENTER))
+        }
+        val entity = PanelEntity.create(session, holder, IntSize2d(REFRESH_WIDTH, REFRESH_HEIGHT), "refresh",
+            Pose(), session.scene.activitySpace)
+        entity.setEnabled(false)
+        return entity
+    }
+
+    private fun setRefreshShown(shown: Boolean) {
+        val panel = refreshPanel ?: return
+        if (shown == refreshShown) return
+        refreshShown = shown
+        panel.setEnabled(shown)
+        if (shown) applyRig()
+    }
 
     private fun createKeysPanel(): PanelEntity {
         val row = LinearLayout(this).apply {
@@ -1479,15 +1769,15 @@ open class XrStreamActivity : ComponentActivity() {
         applyRig()
     }
 
-    private fun recenter(reason: String, keepsOffset: Boolean = false) {
+    private fun recenter(reason: String, keepsOffset: Boolean = false, from: Pose? = null) {
         val text = (if (keepsOffset) "Realigned: " else "Recentered: ") + reason
         Log.i(TAG, text)
         userOffset = Pose()
         settings.rigOffset = null
-        val head = headPose() ?: return applyRig()
+        val head = from ?: headPose() ?: return applyRig()
         basePos = head.translation
         followPos = basePos
-        lastHeadPos = head.translation
+        lastHeadPos = headPose()?.translation ?: head.translation
         walkVelocity = Vector3(0f, 0f, 0f)
         following = false
         followingHeight = false
@@ -1504,7 +1794,7 @@ open class XrStreamActivity : ComponentActivity() {
         if (!rigInitialized) {
             rigInitialized = headPose() != null || !headTracking
             if (rigInitialized) {
-                recenter("app start")
+                if (!placeFromCarried("refreshed")) recenter("app start")
                 // Back where the user last dragged the screens, relative to where they look
                 settings.rigOffset?.let { userOffset = it; settings.rigOffset = it; applyRig() }
             }
@@ -1598,7 +1888,19 @@ open class XrStreamActivity : ComponentActivity() {
             val h = if (barPxPerMeter > 0f) GESTURES_HEIGHT / barPxPerMeter else g.size.height
             g.setPose(rigPose.compose(Pose(Vector3(0f, barBottom - 0.03f - h / 2, -settings.distance + 0.25f))))
         }
-        if (isHosted) session.scene.mainPanelEntity.setPose(rigPose.compose(appLocalPose()))
+        if (isHosted) {
+            val appPose = rigPose.compose(appLocalPose())
+            session.scene.mainPanelEntity.setPose(appPose)
+            // The Refresh button just above the app's window, facing the same way
+            refreshPanel?.takeIf { refreshShown }?.let { r ->
+                val h = if (barPxPerMeter > 0f) REFRESH_HEIGHT / barPxPerMeter else r.size.height
+                // The system draws the app's window scaled up (1.76× on the puck): its size alone
+                // is short of what's seen
+                val window = session.scene.mainPanelEntity
+                val appHeight = (window.size.height.takeIf { it > 0f } ?: settings.appHeight) * window.getScale()
+                r.setPose(appPose.compose(Pose(Vector3(0f, appHeight / 2 + 0.03f + h / 2, 0f))))
+            }
+        }
     }
 
     private fun screenCenterY() = 0.05f + settings.heightOffset
@@ -1972,12 +2274,45 @@ open class XrStreamActivity : ComponentActivity() {
                 when {
                     menuOpen -> setMenuOpen(false)
                     keyboardShown -> hideKeyboard()
+                    isHosted -> backInApp()
                     else -> return super.dispatchKeyEvent(event)
                 }
             }
             return true
         }
+        // The on-screen keyboard sends backspace and enter as key presses to this window, past
+        // the typing service: while keys go to the app, they edit its field here
+        if (isHosted && keysToApp && event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD) {
+            val app = AppTypingService.instance
+            if (app != null && typeKeyIntoApp(app, event)) return true
+        }
         return sendKeyToPc(event) || super.dispatchKeyEvent(event)
+    }
+
+    /** Edits the app's field for a key from the on-screen keyboard; false when it isn't an edit. */
+    private fun typeKeyIntoApp(app: AppTypingService, event: KeyEvent): Boolean {
+        val down = event.action == KeyEvent.ACTION_DOWN
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> if (down) app.backspaceApp()
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (down) app.sendApp()
+            else -> {
+                val c = event.getUnicodeChar(event.metaState)
+                if (c == 0) return false
+                if (down) app.appendApp(c.toChar().toString())
+            }
+        }
+        return true
+    }
+
+    /**
+     * Back, in the third-window app. The key comes to this window, which has the focus, so it
+     * presses the app's own back, up or close button for it.
+     */
+    private fun backInApp() {
+        val app = AppTypingService.instance ?: return status("Back needs the typing service: reopen the third window")
+        val what = app.pressBackInApp()
+        Log.i(TAG, "back: ${what ?: "no back button found"}")
+        if (what == null) status("No back button on screen in ${appLabel(hostedApp ?: "")}")
     }
 
     /** Sends a key to the PC; Ctrl+Alt+R and Ctrl+Alt+M are ours. Safe from any thread. */
@@ -2116,6 +2451,11 @@ open class XrStreamActivity : ComponentActivity() {
             bindService(Intent(this@XrStreamActivity, serviceClass), connection, Context.BIND_AUTO_CREATE)
         }
 
+        fun dispose() {
+            labelEntity.dispose()
+            entity.dispose()
+        }
+
         fun release() {
             main.removeCallbacks(retry)
             // No stop(): a new instance taking over may already be streaming through this
@@ -2238,7 +2578,7 @@ open class XrStreamActivity : ComponentActivity() {
             override fun onTerminated(errorCode: Int, message: String) = main.post {
                 running = false
                 connecting = false
-                if (off) return@post
+                if (off || refreshing) return@post
                 // A stream that was up and dropped: likely the link couldn't carry it
                 val dropped = streamingSince != 0L
                 streamingSince = 0
@@ -2532,6 +2872,21 @@ open class XrStreamActivity : ComponentActivity() {
         /** The activity whose listener the shared touchpad reader reports to. */
         private var touchpadOwner: XrStreamActivity? = null
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private const val REFRESH_WIDTH = 420
+        private const val REFRESH_HEIGHT = 140
+        private const val ORIGIN_JUMP = 0.2f  // meters the head must seem to jump for an origin change to count
+        private const val WAKE_MS = 60L  // the app's screen resumes in this, before we're back on top
+        private const val COVER_POLL_MS = 300L  // how often to check for the app's screen over its main one closing
+        private const val CARRY_MS = 5000L  // how long a refresh's carried placement stays good
+        private const val STREAM_KEEP_MS = 8000L  // the stream processes held through a refresh
+        // Handed from a host to the one replacing it on a refresh
+        private var carriedRig: Pose? = null
+        private var carriedOffset = Pose()
+        private var carriedFor: String? = null
+        private var carriedAt = 0L
+        private var keeperShell: ShellHelper? = null
+        /** A shell helper connection that outlives any one activity, for the step back on top after a refresh. */
+        fun keeper(context: Context) = keeperShell ?: ShellHelper(context) { msg -> Log.i(TAG, msg) }.also { keeperShell = it }
         /** Shorter than this, detecting the turn takes longer than the delay anyway. */
         const val MIN_TURN_DELAY_MS = 1000L
         /** How far a pointer ray may start from the hand or head before it's taken as shifted. */

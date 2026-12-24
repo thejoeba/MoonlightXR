@@ -83,11 +83,18 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
         "rehost failed: ${t.javaClass.simpleName}: ${t.message}"
     }
 
-    override fun enableAccessibility(component: String): String = try {
+    override fun enableAccessibility(component: String, running: Boolean): String = try {
         val current = shell("settings", "get", "secure", "enabled_accessibility_services").trim()
         val list = current.takeUnless { it == "null" || it.isEmpty() }?.split(':').orEmpty()
-        if (component in list) {
+        if (component in list && running) {
             "already enabled"
+        } else if (component in list) {
+            val others = list - component
+            shell("settings", "put", "secure", "enabled_accessibility_services", others.joinToString(":").ifEmpty { "null" })
+            Thread.sleep(300)
+            shell("settings", "put", "secure", "enabled_accessibility_services", (others + component).joinToString(":"))
+            shell("settings", "put", "secure", "accessibility_enabled", "1")
+            "re-enabled (it wasn't running)"
         } else {
             shell("settings", "put", "secure", "enabled_accessibility_services", (list + component).joinToString(":"))
             shell("settings", "put", "secure", "accessibility_enabled", "1")
@@ -96,6 +103,24 @@ class ShellHelperService(@Suppress("UNUSED_PARAMETER") context: Context) : IShel
     } catch (t: Throwable) {
         "failed: ${t.message}"
     }
+    override fun taskActivities(taskId: Int): List<String> = try {
+        // "* Hist  #1: ActivityRecord{abc u0 pkg/.Activity t813 ...}", top first
+        val record = Regex("""\bHist +#\d+: ActivityRecord\{\S+ u\d+ (\S+) t(\d+)""")
+        shell("dumpsys", "activity", "activities").lineSequence()
+            .mapNotNull { record.find(it) }
+            .filter { it.groupValues[2] == taskId.toString() }
+            .map { it.groupValues[1] }
+            .toList()
+    } catch (t: Throwable) {
+        emptyList()
+    }
+
+    override fun hostAgain(taskId: Int, pkg: String, hostComponent: String): String = try {
+        am("start", "--task", taskId.toString(), "-n", hostComponent, "--es", "hosted_app", pkg)
+    } catch (t: Throwable) {
+        "hostAgain failed: ${t.message}"
+    }
+
     @Volatile private var touchpadThread: Thread? = null
 
     @Synchronized
