@@ -303,6 +303,7 @@ open class XrStreamActivity : ComponentActivity() {
     private var following = false
     private var followingHeight = false
     private var heightOffSince = 0L
+    private var headHeight: Float? = null  // smoothed, for following height changes
     private var baseYaw = 0f
     private var targetYaw = 0f
     private var turnedSince = 0L
@@ -649,7 +650,7 @@ open class XrStreamActivity : ComponentActivity() {
         keysToApp = toApp
         if (!::keysChip.isInitialized) return
         keysChip.text = if (toApp) "Keys → ${appLabel(hostedApp ?: "")}" else "Keys → PC"
-        keysChip.background = XrUi.pressable(if (toApp) XrUi.ACCENT else XrUi.CHIP, 999f)
+        keysChip.background = XrUi.pressable(if (toApp) XrUi.ACCENT else XrUi.CHIP, TOOLBAR_RADIUS)
     }
 
     // ---- Control bar and options menu (the activity's own main panel) ----
@@ -701,19 +702,19 @@ open class XrStreamActivity : ComponentActivity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(20, 0, 20, 0)
         }
-        menuChip = XrUi.chip(this, "☰  Menu", color = XrUi.ACCENT) { toggleMenu() }
-        pointerChip = XrUi.chip(this, pointerLabel()) { cyclePointerMode() }
-        puckChip = XrUi.chip(this, puckLabel()) { togglePuckMouse() }
-        screensChip = XrUi.chip(this, screensLabel()) { cycleScreens() }
-        keyboardChip = XrUi.chip(this, "⌨  Keyboard") { toggleKeyboard() }
+        menuChip = XrUi.chip(this, "☰  Menu", color = XrUi.ACCENT, radius = TOOLBAR_RADIUS) { toggleMenu() }
+        pointerChip = XrUi.chip(this, pointerLabel(), radius = TOOLBAR_RADIUS) { cyclePointerMode() }
+        puckChip = XrUi.chip(this, puckLabel(), radius = TOOLBAR_RADIUS) { togglePuckMouse() }
+        screensChip = XrUi.chip(this, screensLabel(), radius = TOOLBAR_RADIUS) { cycleScreens() }
+        keyboardChip = XrUi.chip(this, "⌨  Keyboard", radius = TOOLBAR_RADIUS) { toggleKeyboard() }
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = XrUi.rounded(XrUi.BACKGROUND, 999f, Color.argb(60, 255, 255, 255))
+            background = XrUi.rounded(XrUi.BACKGROUND, TOOLBAR_RADIUS + 14f, Color.argb(60, 255, 255, 255))
             setPadding(22, 14, 22, 14)
             addView(menuChip)
             addView(XrUi.spacer(context))
-            addView(XrUi.chip(context, "⟲  Recenter") { recenter("Recenter button") })
+            addView(XrUi.chip(context, "⟲  Recenter", radius = TOOLBAR_RADIUS) { recenter("Recenter button") })
             addView(XrUi.spacer(context))
             addView(keyboardChip)
             addView(XrUi.spacer(context))
@@ -731,15 +732,22 @@ open class XrStreamActivity : ComponentActivity() {
                 puckChip.visibility = View.GONE
                 puckChipSpacer?.visibility = View.GONE
             }
-            gesturesChip = XrUi.chip(context, "✋  Gestures") { toggleGestures() }
+            gesturesChip = XrUi.chip(context, "✋  Gestures", radius = TOOLBAR_RADIUS) { toggleGestures() }
             addView(gesturesChip)
             if (isHosted) {
-                keysChip = XrUi.chip(context, "Keys → PC") { setKeysToApp(!keysToApp) }
+                keysChip = XrUi.chip(context, "Keys → PC", radius = TOOLBAR_RADIUS) { setKeysToApp(!keysToApp) }
                 addView(XrUi.spacer(context))
                 addView(keysChip)
             }
             addView(statusView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(XrUi.chip(context, "✕", color = XrUi.CHIP) { exit() })
+            addView(XrUi.chip(context, "✕", color = XrUi.CHIP, radius = TOOLBAR_RADIUS) { exit() })
+            // Tall buttons: easy to hit with a hand pointer while walking
+            for (i in 0 until childCount) {
+                val chip = getChildAt(i) as? TextView ?: continue
+                if (chip === statusView) continue
+                chip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT)
+            }
         }
     }
 
@@ -751,7 +759,7 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun setGesturesOpen(open: Boolean) {
         gesturesOpen = open
-        gesturesChip?.background = XrUi.pressable(if (open) XrUi.ACCENT else XrUi.CHIP, 999f)
+        gesturesChip?.background = XrUi.pressable(if (open) XrUi.ACCENT else XrUi.CHIP, TOOLBAR_RADIUS)
         if (open) fillGestures()
         gesturesPanel?.setEnabled(open)
         applyRig()
@@ -894,7 +902,7 @@ open class XrStreamActivity : ComponentActivity() {
             }
             stepper("Turn after", "%.1f s".format(settings.turnDelayMs / 1000f),
                 hint = "Walking: how long you walk that way first") {
-                settings.turnDelayMs = (settings.turnDelayMs + it * 250).coerceIn(0, 5000); rebuildMenu()
+                settings.turnDelayMs = (settings.turnDelayMs + it * 250).coerceIn(MIN_TURN_DELAY_MS, 5000); rebuildMenu()
             }
                         stepper("Distance", "%.1f m".format(settings.distance)) {
                 settings.distance = (settings.distance + it * 0.1f).coerceIn(0.6f, 3.5f); layoutChanged()
@@ -1058,7 +1066,7 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun showKeyboard() {
         keyboardShown = true
-        keyboardChip.background = XrUi.pressable(XrUi.ACCENT, 999f)
+        keyboardChip.background = XrUi.pressable(XrUi.ACCENT, TOOLBAR_RADIUS)
         main.post { keyCapture.show() }
         keysPanel?.setEnabled(true)
         applyRig()
@@ -1066,7 +1074,7 @@ open class XrStreamActivity : ComponentActivity() {
 
     private fun hideKeyboard() {
         keyboardShown = false
-        keyboardChip.background = XrUi.pressable(XrUi.CHIP, 999f)
+        keyboardChip.background = XrUi.pressable(XrUi.CHIP, TOOLBAR_RADIUS)
         keyCapture.hide()
         keysPanel?.setEnabled(false)
         setArmed(emptySet())
@@ -1484,6 +1492,7 @@ open class XrStreamActivity : ComponentActivity() {
         following = false
         followingHeight = false
         heightOffSince = 0
+        headHeight = null
         baseYaw = yawOf(head)
         targetYaw = baseYaw
         turnedSince = 0
@@ -1507,7 +1516,12 @@ open class XrStreamActivity : ComponentActivity() {
         // don't bob the screens), only once you've moved off, and through two smoothing
         // stages, so neither tracking noise nor head sway shakes them
         // Height: steps bob a few cm and spring back; sitting, standing and stairs move it for good
-        val rise = head.translation.y - basePos.y
+        // Against your head height smoothed over about a second, so the bob of each step doesn't
+        // stop the screens partway and start them again (they used to stutter their way there)
+        val smoothY = (headHeight ?: head.translation.y) + (head.translation.y - (headHeight ?: head.translation.y)) *
+            (1f - exp(-dt / HEIGHT_SMOOTHING))
+        headHeight = smoothY
+        val rise = smoothY - basePos.y
         if (abs(rise) > HEIGHT_START) {
             if (heightOffSince == 0L) heightOffSince = now
             if (now - heightOffSince > HEIGHT_DELAY_MS) followingHeight = true
@@ -1518,7 +1532,7 @@ open class XrStreamActivity : ComponentActivity() {
             val y = basePos.y + rise * (1f - exp(-dt / 0.4f))
             basePos = Vector3(basePos.x, y, basePos.z)
             followPos = Vector3(followPos.x, y, followPos.z)
-            if (abs(rise) < FOLLOW_STOP) followingHeight = false
+            if (abs(rise) < HEIGHT_STOP) followingHeight = false
         }
         // Lead by the walking velocity: the two smoothing stages trail about 0.6 s behind, which at
         // walking pace would bring the screens half a meter closer to your face
@@ -1547,12 +1561,13 @@ open class XrStreamActivity : ComponentActivity() {
         val speed = walkVelocity.length
         val walkYaw = atan2(-walkVelocity.x, -walkVelocity.z)
         val forward = abs(angleDiff(walkYaw, yawOf(head))) < Math.toRadians(70.0).toFloat()
-        if (speed > WALK_SPEED && forward) {
+        // Turn after: counted from when you've been walking off the screens' way, so a long
+        // delay holds mid-walk too
+        if (speed > WALK_SPEED && forward && abs(angleDiff(walkYaw, targetYaw)) > settings.turnDegrees) {
             if (walkingSince == 0L) walkingSince = now
-            if (now - walkingSince > settings.turnDelayMs &&
-                abs(angleDiff(walkYaw, targetYaw)) > settings.turnDegrees
-            ) {
+            if (now - walkingSince > settings.turnDelayMs) {
                 targetYaw = walkYaw
+                walkingSince = 0
                 Log.i(TAG, "Turned: following your walking direction")
             }
         } else {
@@ -1739,6 +1754,8 @@ open class XrStreamActivity : ComponentActivity() {
     private var fingerMoved = 0f
     private var lastTapAt = 0L
     private var puckDragging = false
+    /** Where the PC's cursor is on the one screen streaming, when the app knows; host pixels. */
+    private var puckCursor: Pair<Float, Float>? = null
     private var puckMoveX = 0f
     private var puckMoveY = 0f
 
@@ -1764,6 +1781,21 @@ open class XrStreamActivity : ComponentActivity() {
                 val gain = PUCK_MOUSE_GAIN * (1f + min(hypot(dx, dy) / 40f, 2f))
                 puckMoveX += dx * gain
                 puckMoveY += dy * gain
+                // One screen: the PC may have other monitors that aren't streamed, so the cursor
+                // stays on this one: placed exactly, held at its edges
+                if (panels.count { !it.off } == 1) {
+                    val (cx, cy) = puckCursor ?: (settings.width / 2f to settings.height / 2f)
+                    val nx = (cx + puckMoveX).coerceIn(0f, settings.width - 1f)
+                    val ny = (cy + puckMoveY).coerceIn(0f, settings.height - 1f)
+                    puckMoveX = 0f
+                    puckMoveY = 0f
+                    if (nx.toInt() != cx.toInt() || ny.toInt() != cy.toInt()) {
+                        panel.call { mousePosition(nx.toInt(), ny.toInt(), settings.width, settings.height) }
+                    }
+                    puckCursor = nx to ny
+                    return
+                }
+                puckCursor = null
                 val mx = puckMoveX.toInt()
                 val my = puckMoveY.toInt()
                 if (mx != 0 || my != 0) {
@@ -1945,11 +1977,14 @@ open class XrStreamActivity : ComponentActivity() {
             }
             return true
         }
-        return sendKeyToPc(event)
+        return sendKeyToPc(event) || super.dispatchKeyEvent(event)
     }
 
     /** Sends a key to the PC; Ctrl+Alt+R and Ctrl+Alt+M are ours. Safe from any thread. */
     private fun sendKeyToPc(event: KeyEvent): Boolean {
+        // Only typing goes to the PC; buttons on the glasses and the puck (dimming, volume) stay
+        // with the system
+        if (!event.isFromKeyboard() && event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) return false
         val down = event.action == KeyEvent.ACTION_DOWN
         if (event.isCtrlPressed && event.isAltPressed) {
             when (event.keyCode) {
@@ -2290,6 +2325,10 @@ open class XrStreamActivity : ComponentActivity() {
             // drift off it after the origin moves at startup, mirrored on the two screens
             val (x, y) = rayToPixels(pointerOrigin(event), event.direction) ?: toPixels(hitPosition)
             lastHoverPanel = this
+            // Pointing in mouse mode puts the PC's cursor here: the puck carries on from it
+            if (settings.pointerMode == POINTER_MOUSE && !(event.source == InputEvent.Source.MOUSE && settings.puckPcMouse)) {
+                puckCursor = x.toFloat() to y.toFloat()
+            }
             val w = settings.width
             val h = settings.height
             // The puck is driving the PC's mouse directly: its XR pointer mustn't click too
@@ -2469,8 +2508,9 @@ open class XrStreamActivity : ComponentActivity() {
         private const val HEAD_TRACKING = "android.permission.HEAD_TRACKING"
         private const val HAND_TRACKING = "android.permission.HAND_TRACKING"
         private const val DRAG_SLOP = 0.012f
-        private const val BAR_WIDTH = 1500
-        private const val BAR_HEIGHT = 120
+        private const val BAR_WIDTH = 1850
+        private const val BAR_HEIGHT = 230
+        private const val TOOLBAR_RADIUS = 44f  // squircle-ish, not pills
         private const val MENU_HEIGHT = 980
         private const val GESTURES_WIDTH = 1500
         private const val KEYS_WIDTH = 1500
@@ -2492,6 +2532,8 @@ open class XrStreamActivity : ComponentActivity() {
         /** The activity whose listener the shared touchpad reader reports to. */
         private var touchpadOwner: XrStreamActivity? = null
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        /** Shorter than this, detecting the turn takes longer than the delay anyway. */
+        const val MIN_TURN_DELAY_MS = 1000L
         /** How far a pointer ray may start from the hand or head before it's taken as shifted. */
         const val POINTER_ORIGIN_SLACK = 0.15f
         const val SCREENS_BOTH = 0
@@ -2503,6 +2545,8 @@ open class XrStreamActivity : ComponentActivity() {
         private const val FOLLOW_LEAD = 0.6f  // seconds of walking velocity to aim ahead by
         private const val HEIGHT_START = 0.12f  // meters your head rises or drops before the screens follow
         private const val HEIGHT_DELAY_MS = 500L  // ...and for how long, so step bob never counts
+        private const val HEIGHT_SMOOTHING = 0.8f  // seconds: longer than a step, so the bob averages out
+        private const val HEIGHT_STOP = 0.01f  // meters: followed all the way, not stopped short
         private const val WALK_SPEED = 0.35f  // m/s of steady walking before the heading follows it
         private const val QUAD_WIDTH = 1.4f
         private const val QUAD_HEIGHT = QUAD_WIDTH * 9f / 16f
@@ -2726,7 +2770,7 @@ class XrSettings(context: Context) {
         get() = p.getInt("turnDegrees", 35)
         set(v) = p.edit().putInt("turnDegrees", v).apply()
     var turnDelayMs: Long
-        get() = p.getInt("turnDelayMs", 1500).toLong()
+        get() = p.getInt("turnDelayMs", 1500).toLong().coerceAtLeast(XrStreamActivity.MIN_TURN_DELAY_MS)
         set(v) = p.edit().putInt("turnDelayMs", v.toInt()).apply()
     val turnDegrees get() = Math.toRadians(turnAngleDegrees.toDouble()).toFloat()
 }

@@ -50,6 +50,7 @@ object XrUi {
         color: Int = CHIP,
         textColor: Int = TEXT,
         size: Float = 17f,
+        radius: Float = 999f,
         onClick: (TextView) -> Unit,
     ) = TextView(context).apply {
         text = label
@@ -59,7 +60,7 @@ object XrUi {
         isSingleLine = true
         ellipsize = TextUtils.TruncateAt.END
         setPadding(30, 16, 30, 16)
-        background = pressable(color, 999f)
+        background = pressable(color, radius)
         isClickable = true
         setOnClickListener { onClick(this) }
     }
